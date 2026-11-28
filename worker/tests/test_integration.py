@@ -578,6 +578,7 @@ class EchoJobIntegrationTests(TestCase):
 
     def test_settle_moves_finished_child_folders_onto_the_parent(self):
         from QueueDB.array_job import settle_finished_arrays
+        from worker import bases
 
         parent = seed_echo_job(self.tmp, job_name="left-waiting")
         parent.is_executable = 0
@@ -598,6 +599,10 @@ class EchoJobIntegrationTests(TestCase):
             folder = user / child.result
             folder.mkdir(parents=True)
             (folder / "out{}.txt".format(index)).write_text("ok")
+            bases.save_output_dict(
+                {"OUTPUTS": [str(folder / "out{}.txt".format(index))], "LAST_OUTPUT_STRING": str(folder) + "/a " + str(folder) + "/b"},
+                child.id,
+            )
             children.append(child)
 
         settle_finished_arrays()
@@ -610,3 +615,7 @@ class EchoJobIntegrationTests(TestCase):
             published = user / parent.result / child.array_setting / "out{}.txt".format(child.array_setting)
             self.assertEqual(published.read_text(), "ok")
             self.assertFalse((user / "{}v0".format(child.id)).exists())
+            saved = bases.load_output_dict(child.id)
+            moved = user / parent.result / child.array_setting
+            self.assertEqual(saved["OUTPUTS"], [str(published)])
+            self.assertEqual(saved["LAST_OUTPUT_STRING"], str(moved) + "/a " + str(moved) + "/b")

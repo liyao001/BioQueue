@@ -7,7 +7,9 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -738,6 +740,26 @@ _BUNDLE_DIR = re.compile(
 )
 
 
+def _path_written_before(body, start, end):
+    """The path that ends at ``end``, without a flag or assignment in front.
+
+    ``--file=/data/protocol_files/3/scripts`` and ``-I/data/...`` name the
+    path ``/data/protocol_files/3/scripts``. Rewriting the whole word would
+    drop ``--file=`` or ``-I`` from the command.
+    """
+    head = body[:start]
+    cut = max(head.rfind(ch) for ch in " \t\n\"'`")
+    word = body[cut + 1 : end]
+    lead = word[: start - (cut + 1)]
+    # Keep ``$HOME/...`` and ``~/...`` whole; they are one path to the shell.
+    separator = max(lead.rfind(ch) for ch in "=:,;(")
+    path = word[separator + 1 :]
+    if path.startswith(("/", "~", "$")):
+        return path
+    slash = path.find("/")
+    return path[slash:] if slash >= 0 else path
+
+
 def _referenced_bundle_dirs(body):
     """Protocol ``scripts`` and ``assets`` directories named in a command.
 
@@ -765,9 +787,7 @@ def _referenced_bundle_dirs(body):
 
     for match in _BUNDLE_DIR.finditer(body):
         protocol_id, role = match.group(1), match.group(2)
-        head = body[: match.start()]
-        cut = max(head.rfind(ch) for ch in " \t\n\"'`")
-        written = body[cut + 1 : match.end()]
+        written = _path_written_before(body, match.start(), match.end())
         add(written, written, protocol_id, role)
     if root:
         rooted = re.compile(
@@ -814,6 +834,53 @@ def _rewrite_dir_prefix(body, local_dir, shell_var):
     return body
 
 
+# Slurm rejects batch scripts above max_script_size (4 MB by default).
+# Base64 grows the files by a third, so embed at most this many raw bytes.
+MAX_EMBED_BYTES = 2 * 1024 * 1024
+
+
+def _bundle_var(protocol_id, role):
+    return "BQ_PROTOCOL_%s_%s" % (protocol_id, role)
+
+
+def _unpack_chunks(var, protocol_id, role, files):
+    chunks = [
+        '%s="${SLURM_TMPDIR:-${TMPDIR:-/tmp}}/bq-${SLURM_JOB_ID:-$$}-%s-%s"'
+        % (var, protocol_id, role),
+        'mkdir -p "$%s"' % var,
+    ]
+    for relative, full in files:
+        try:
+            with open(full, "rb") as handle:
+                payload = handle.read()
+        except OSError as exc:
+            logger.error("could not read protocol file %s: %s", full, exc)
+            return None
+        encoded = base64.b64encode(payload).decode("ascii")
+        wrapped = "\n".join(encoded[i : i + 76] for i in range(0, len(encoded), 76))
+        parent = posixpath.dirname(relative)
+        if parent:
+            chunks.append('mkdir -p "$%s/%s"' % (var, parent))
+        chunks.append("base64 -d > \"$%s/%s\" <<'BQEOF'" % (var, relative))
+        chunks.append(wrapped)
+        chunks.append("BQEOF")
+        if relative.endswith(".sh") or os.access(full, os.X_OK):
+            chunks.append('chmod +x "$%s/%s"' % (var, relative))
+    return chunks
+
+
+def _stage_bundle_dir(extras, local_dir, protocol_id, role, var):
+    """Rsync one bundle directory to the login node. Returns shell lines or None."""
+    remote = extras.get("remote") or {}
+    scripts_dir = _text(remote.get("scripts_dir")) or "/tmp/bioqueue-scripts"
+    remote_dir = posixpath.join(scripts_dir, "protocol_files", str(protocol_id), role)
+    rc, out = _rsync_to_remote(remote, local_dir, remote_dir, is_dir=True)
+    if rc != 0:
+        logger.error("protocol bundle %s/%s stage-in failed: %s", protocol_id, role, out)
+        return None
+    return ["%s=%s" % (var, shlex.quote(remote_dir))]
+
+
 def _embed_protocol_files(extras):
     """Pack referenced protocol files into the batch script.
 
@@ -821,6 +888,11 @@ def _embed_protocol_files(extras):
     batch script on a compute node, which often cannot see that path. The
     script unpacks the whole directory into node-local scratch and the command
     uses that copy, so helpers next to the entry script come along.
+
+    Files larger than MAX_EMBED_BYTES in total would push the script past
+    Slurm's size limit. Over SSH they are copied to the login node's
+    ``scripts_dir`` instead. A local submission keeps the BioQueue path, which
+    the compute nodes then have to see.
     """
     extras = _extras(extras)
     body = extras.get("body")
@@ -829,8 +901,8 @@ def _embed_protocol_files(extras):
     refs = _referenced_bundle_dirs(body)
     if not refs:
         return True
-    chunks = []
-    rewritten = body
+    listed = []
+    total = 0
     for written, local_dir, protocol_id, role in refs:
         if not os.path.isdir(local_dir):
             logger.error(
@@ -844,34 +916,37 @@ def _embed_protocol_files(extras):
         if not files:
             logger.error("protocol bundle %s/%s is empty: %s", protocol_id, role, local_dir)
             return False
-        var = "BQ_PROTOCOL_%s_%s" % (protocol_id, role)
-        chunks.append(
-            '%s="${SLURM_TMPDIR:-${TMPDIR:-/tmp}}/bq-${SLURM_JOB_ID:-$$}-%s-%s"'
-            % (var, protocol_id, role)
-        )
-        chunks.append('mkdir -p "$%s"' % var)
-        for relative, full in files:
+        for _relative, full in files:
             try:
-                with open(full, "rb") as handle:
-                    payload = handle.read()
-            except OSError as exc:
-                logger.error("could not read protocol file %s: %s", full, exc)
-                return False
-            encoded = base64.b64encode(payload).decode("ascii")
-            wrapped = "\n".join(encoded[i : i + 76] for i in range(0, len(encoded), 76))
-            parent = posixpath.dirname(relative)
-            if parent:
-                chunks.append('mkdir -p "$%s/%s"' % (var, parent))
-            chunks.append("base64 -d > \"$%s/%s\" <<'BQEOF'" % (var, relative))
-            chunks.append(wrapped)
-            chunks.append("BQEOF")
-            if relative.endswith(".sh") or os.access(full, os.X_OK):
-                chunks.append('chmod +x "$%s/%s"' % (var, relative))
+                total += os.path.getsize(full)
+            except OSError:
+                pass
+        listed.append((written, local_dir, protocol_id, role, files))
+    embed = total <= MAX_EMBED_BYTES
+    if not embed and not extras.get("remote"):
+        logger.warning(
+            "protocol files are %d bytes, too large to embed in the batch script; "
+            "compute nodes must be able to read them at their BioQueue path",
+            total,
+        )
+        return True
+    chunks = []
+    rewritten = body
+    for written, local_dir, protocol_id, role, files in listed:
+        var = _bundle_var(protocol_id, role)
+        if embed:
+            lines = _unpack_chunks(var, protocol_id, role, files)
+        else:
+            lines = _stage_bundle_dir(extras, local_dir, protocol_id, role, var)
+        if lines is None:
+            return False
+        chunks.extend(lines)
         rewritten = _rewrite_dir_prefix(rewritten, written, var)
         if local_dir != written:
             rewritten = _rewrite_dir_prefix(rewritten, local_dir, var)
         logger.info(
-            "embedding protocol %s %s (%d files) into the batch script",
+            "%s protocol %s %s (%d files)",
+            "embedding" if embed else "staging",
             protocol_id,
             role,
             len(files),
@@ -1641,6 +1716,97 @@ def _copy_one_result(remote, remote_dir, dest_dir):
     return False, out
 
 
+def _array_task_name(remote_dir, job_id):
+    """``<sbatch id>_<task>`` when ``remote_dir`` is one array task's folder."""
+    base = posixpath.basename(_text(remote_dir).rstrip("/"))
+    jid = _safe_job_id(job_id)
+    if jid and base.startswith(jid + "_") and base[len(jid) + 1 :].isdigit():
+        return base
+    return ""
+
+
+def _merge_task_files(staging, dest_dir, task, owners):
+    """Move one task's files into ``dest_dir``.
+
+    Tasks usually write distinct names (``sample_a/``, ``sample_b/``), and
+    those land in the job folder as they are. When another task already
+    placed a file at the same path, this task's copy goes under ``<task>/``
+    instead, so no task's output is overwritten. ``owners`` maps each merged
+    path to the task that wrote it.
+    """
+    moved_aside = 0
+    for dirpath, dirnames, filenames in os.walk(staging, followlinks=False):
+        rel_dir = os.path.relpath(dirpath, staging)
+        rel_dir = "" if rel_dir == "." else rel_dir
+        for name in list(dirnames):
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                dirnames.remove(name)
+                filenames.append(name)
+        for name in filenames:
+            rel = os.path.join(rel_dir, name) if rel_dir else name
+            key = rel.replace(os.sep, "/")
+            owner = owners.get(key)
+            target = os.path.join(dest_dir, rel)
+            clash = owner not in (None, task) or (
+                os.path.isdir(target) and not os.path.islink(target)
+            )
+            if clash:
+                target = os.path.join(dest_dir, task, rel)
+                moved_aside += 1
+            else:
+                owners[key] = task
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            if os.path.isdir(target) and not os.path.islink(target):
+                shutil.rmtree(target)
+            os.replace(os.path.join(dirpath, name), target)
+        if not filenames and not dirnames and rel_dir:
+            os.makedirs(os.path.join(dest_dir, rel_dir), exist_ok=True)
+    if moved_aside:
+        logger.warning(
+            "array task %s wrote %d file(s) that another task also wrote; kept them under %s/",
+            task,
+            moved_aside,
+            task,
+        )
+
+
+def _copy_array_task(remote, remote_dir, dest_dir, task, extras):
+    """Rsync one array task into a scratch folder, then merge it into ``dest_dir``.
+
+    Same return shape as ``_copy_one_result``.
+    """
+    try:
+        staging = tempfile.mkdtemp(prefix=".bq-task-", dir=dest_dir)
+    except OSError as exc:
+        logger.warning("cannot create staging folder in %s: %s", dest_dir, exc)
+        return False, str(exc)
+    try:
+        copied, out = _copy_one_result(remote, remote_dir, staging + os.sep)
+        if copied is not True:
+            return copied, out
+        owners = extras.get("_array_file_owners")
+        if not isinstance(owners, dict):
+            owners = {}
+            extras["_array_file_owners"] = owners
+        try:
+            _merge_task_files(staging, dest_dir, task, owners)
+        except OSError as exc:
+            logger.warning("merging array task %s failed: %s", task, exc)
+            return False, str(exc)
+        return True, out
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def _fetched_tasks(extras):
+    fetched = extras.get("_fetched_array_tasks")
+    if not isinstance(fetched, set):
+        fetched = set()
+        extras["_fetched_array_tasks"] = fetched
+    return fetched
+
+
 def _array_task_states(job_id, extras):
     """Per-task states. None when squeue itself could not be reached.
 
@@ -1697,10 +1863,7 @@ def fetch_finished_tasks(job_id, extras=None):
         for task, state in sorted(states.items())
         if _task_is_ready(state, requeue)
     ]
-    fetched = extras.get("_fetched_array_tasks")
-    if not isinstance(fetched, set):
-        fetched = set()
-        extras["_fetched_array_tasks"] = fetched
+    fetched = _fetched_tasks(extras)
     pending = [task for task in ready if task not in fetched]
     if not pending:
         return True
@@ -1712,7 +1875,7 @@ def fetch_finished_tasks(job_id, extras=None):
         pass
     for task in pending:
         remote_dir = posixpath.join(result_root.rstrip("/"), task) + "/"
-        copied, _out = _copy_one_result(remote, remote_dir, dest_dir)
+        copied, _out = _copy_array_task(remote, remote_dir, dest_dir, task, extras)
         if copied is True:
             fetched.add(task)
             logger.info("fetched finished array task %s", task)
@@ -1748,13 +1911,25 @@ def fetch_results(job_id, extras=None):
     synced = False
     failed = False
     last_out = ls_out
+    fetched = _fetched_tasks(extras)
     for remote_dir in remote_dirs:
-        # Array tasks publish side by side (269059_0, 269059_1, ...).
-        # Unpack each slot into the job folder, so 269059_1/sample/ arrives
-        # as sample/. A later task replaces a file that shares its path.
-        copied, out = _copy_one_result(remote, remote_dir, dest_dir)
+        # Array tasks publish side by side (269059_0, 269059_1, ...). Each
+        # slot is unpacked into the job folder, so 269059_1/sample/ arrives as
+        # sample/. A path two tasks both wrote keeps the later copy under
+        # <task>/ rather than replacing the earlier one.
+        task = _array_task_name(remote_dir, job_id)
+        if task and task in fetched:
+            # Copied when it finished; a finished task's folder does not change.
+            synced = True
+            continue
+        if task:
+            copied, out = _copy_array_task(remote, remote_dir, dest_dir, task, extras)
+        else:
+            copied, out = _copy_one_result(remote, remote_dir, dest_dir)
         last_out = out
         if copied is True:
+            if task:
+                fetched.add(task)
             synced = True
             continue
         if copied is None:

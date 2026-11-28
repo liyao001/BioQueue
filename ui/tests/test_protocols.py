@@ -1086,3 +1086,89 @@ class ProtocolTests(Ui3TestCase):
         response = self.client.post(reverse("ui3:protocol_delete", args=[self.protocol.id]))
         self.assertEqual(response.status_code, 302)
         self.assertFalse(os.path.exists(path))
+
+    def test_delete_protocol_with_a_running_job_is_refused(self):
+        from QueueDB.models import Job, JobStatus
+
+        job = Job.objects.create(
+            user=self.user,
+            protocol=self.protocol,
+            protocol_ver="test",
+            job_name="live",
+            parameter="",
+            input_file="",
+            status=JobStatus.RUNNING,
+        )
+        self.login()
+        htmx = self.client.post(
+            reverse("ui3:protocol_delete", args=[self.protocol.id]),
+            HTTP_HX_REQUEST="true",
+        )
+        self.assertEqual(htmx.status_code, 400)
+        self.assertContains(htmx, "Stop job #{}".format(job.id), status_code=400)
+        plain = self.client.post(reverse("ui3:protocol_delete", args=[self.protocol.id]))
+        self.assertEqual(plain.status_code, 302)
+        self.assertTrue(ProtocolList.objects.filter(pk=self.protocol.id).exists())
+        self.assertTrue(Job.objects.filter(pk=job.id).exists())
+
+        Job.objects.filter(pk=job.id).update(status=JobStatus.FINISHED)
+        done = self.client.post(reverse("ui3:protocol_delete", args=[self.protocol.id]))
+        self.assertEqual(done.status_code, 302)
+        self.assertFalse(ProtocolList.objects.filter(pk=self.protocol.id).exists())
+
+    def test_failed_bundle_import_leaves_no_files(self):
+        import io
+        import json
+        import zipfile
+
+        from QueueDB.protocol_bundle import list_files
+        from ui import services
+
+        raw = io.BytesIO()
+        with zipfile.ZipFile(raw, "w") as archive:
+            archive.writestr("protocol.json", json.dumps({"name": "half", "step": []}).encode())
+            archive.writestr("scripts/run.sh", b"echo leaked\n")
+            archive.writestr("references.json", json.dumps({"hg38": 5}).encode())
+        with self.assertRaises(services.ProtocolImportError):
+            services.import_protocol_bundle(self.user, raw.getvalue())
+        self.assertFalse(ProtocolList.objects.filter(name="half").exists())
+        fresh = ProtocolList.objects.create(name="next", user=self.user)
+        self.assertEqual(list_files(fresh.id), {"scripts": [], "assets": []})
+
+    def test_import_checks_upload_size_before_reading(self):
+        from QueueDB.protocol_bundle import MAX_BUNDLE_BYTES
+        from ui import services
+
+        class HugeUpload:
+            name = "huge.zip"
+            size = MAX_BUNDLE_BYTES + 1
+
+            def read(self, *args):
+                raise AssertionError("read() must not run for an oversized upload")
+
+        with self.assertRaisesMessage(services.ProtocolImportError, "too large"):
+            services.import_protocol_from_upload(self.user, HugeUpload())
+
+    def test_bundle_files_are_part_of_the_protocol_version(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        from QueueDB.models import _recompute_protocol_ver
+        from ui import services
+
+        _recompute_protocol_ver(self.protocol)
+        self.protocol.refresh_from_db()
+        plain = self.protocol.ver
+        services.save_protocol_bundle_file(
+            self.protocol, "scripts", SimpleUploadedFile("run.sh", b"echo 1\n")
+        )
+        self.protocol.refresh_from_db()
+        first = self.protocol.ver
+        self.assertNotEqual(first, plain)
+        services.save_protocol_bundle_file(
+            self.protocol, "scripts", SimpleUploadedFile("run.sh", b"echo 2\n")
+        )
+        self.protocol.refresh_from_db()
+        self.assertNotIn(self.protocol.ver, (plain, first))
+        services.delete_protocol_bundle_file(self.protocol, "scripts", "run.sh")
+        self.protocol.refresh_from_db()
+        self.assertEqual(self.protocol.ver, plain)

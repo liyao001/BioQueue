@@ -1,8 +1,6 @@
 import os
 from urllib.parse import urlencode
 
-from django.core.paginator import Paginator
-from django.db.models import Q
 from django.http import JsonResponse
 from django.shortcuts import render
 from django.urls import reverse
@@ -11,7 +9,7 @@ from django.views.decorators.http import require_GET
 from .. import services
 from ..decorators import ui3_login_required
 from ..genome import GENOMES, describe_igv_file, genomic_files
-from ..http import delegate_for, int_or_none
+from ..http import int_or_none
 
 
 def _bytes_url(job_id, trace):
@@ -42,39 +40,10 @@ def _track_payload(job, trace):
     return info
 
 
-IGV_JOB_PAGE = 15
-
-
-def recent_igv_jobs(user, q="", page=1):
-    """One page of readable top-level jobs for the track picker."""
-    delegate = delegate_for(user)
-    qs = services.owned_jobs(user, scope="all").filter(parent_job__isnull=True)
-    text = (q or "").strip()
-    if text.isdigit():
-        qs = qs.filter(Q(pk=int(text)) | Q(job_name__icontains=text))
-    elif text:
-        qs = qs.filter(job_name__icontains=text)
-    owner_id = getattr(delegate, "id", None)
-    try:
-        page_number = int(page)
-    except (TypeError, ValueError):
-        page_number = 1
-    job_page = Paginator(qs.order_by("-pk"), IGV_JOB_PAGE).get_page(page_number)
-    rows = [
-        {
-            "id": job.id,
-            "job_name": job.job_name,
-            "shared": job.user_id != owner_id,
-        }
-        for job in job_page.object_list
-    ]
-    return rows, job_page
-
-
 @ui3_login_required
 @require_GET
 def igv_page(request):
-    jobs, job_page = recent_igv_jobs(request.user)
+    jobs, job_page = services.recent_igv_jobs(request.user)
     return render(
         request,
         "ui3/igv/page.html",
@@ -107,7 +76,7 @@ def igv_track(request):
 @require_GET
 def igv_jobs(request):
     q = request.GET.get("q") or ""
-    jobs, job_page = recent_igv_jobs(request.user, q, request.GET.get("page") or 1)
+    jobs, job_page = services.recent_igv_jobs(request.user, q, request.GET.get("page") or 1)
     return render(
         request,
         "ui3/igv/_jobs.html",

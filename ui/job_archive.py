@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import tarfile
 import threading
 import time
@@ -34,9 +35,91 @@ MAX_ARCHIVE_FILES = 100_000
 _NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _BUILD_LOCK = threading.Lock()
 
+# A Working row records who is building it and when it last made progress,
+# as ``bq-build:<token>:<epoch>`` in ``comment``. The builder refreshes the
+# time while it writes. A row whose builder stopped (restart, crash, OOM)
+# goes back to Queued once the time is this old.
+CLAIM_PREFIX = "bq-build:"
+HEARTBEAT_SECONDS = 60
+STALE_BUILD_SECONDS = 30 * 60
+
 
 class ArchiveBuildError(Exception):
     """User-facing reason an archive tar was not written."""
+
+
+class _BuildLost(Exception):
+    """Another builder reclaimed this archive. Stop without touching the row."""
+
+
+def _claim_text(token, when=None):
+    return "{}{}:{}".format(CLAIM_PREFIX, token, int(time.time() if when is None else when))
+
+
+def _claim_time(comment):
+    """Epoch of the last heartbeat, or None when ``comment`` is not a claim."""
+    text = comment or ""
+    if not text.startswith(CLAIM_PREFIX):
+        return None
+    _token, _sep, stamp = text[len(CLAIM_PREFIX):].rpartition(":")
+    try:
+        return int(stamp)
+    except ValueError:
+        return None
+
+
+class _Heartbeat:
+    """Refresh the claim while a build runs. Raises _BuildLost if it was taken."""
+
+    def __init__(self, pk, token):
+        self.pk = pk
+        self.token = token
+        self.last = time.time()
+
+    def owned(self):
+        return FileArchive.objects.filter(
+            pk=self.pk,
+            status=ARCHIVE_WORKING,
+            comment__startswith="{}{}:".format(CLAIM_PREFIX, self.token),
+        )
+
+    def beat(self):
+        now = time.time()
+        if now - self.last < HEARTBEAT_SECONDS:
+            return
+        self.last = now
+        if not self.owned().update(comment=_claim_text(self.token, now)):
+            raise _BuildLost()
+
+
+class _BeatingReader:
+    """File wrapper that keeps the claim fresh while tar reads a large file."""
+
+    def __init__(self, handle, heartbeat):
+        self._handle = handle
+        self._heartbeat = heartbeat
+
+    def read(self, size=-1):
+        if self._heartbeat is not None:
+            self._heartbeat.beat()
+        return self._handle.read(size)
+
+
+def reclaim_stale_archives(now=None):
+    """Put Working archives whose builder stopped back in the queue."""
+    cutoff = (time.time() if now is None else now) - STALE_BUILD_SECONDS
+    reclaimed = 0
+    rows = FileArchive.objects.filter(status=ARCHIVE_WORKING).values_list("pk", "comment")
+    for pk, comment in list(rows):
+        stamp = _claim_time(comment)
+        if stamp is not None and stamp >= cutoff:
+            continue
+        reclaimed += FileArchive.objects.filter(
+            pk=pk, status=ARCHIVE_WORKING, comment=comment
+        ).update(status=ARCHIVE_QUEUED, comment="")
+    if reclaimed:
+        logger.warning("Requeued %d archive(s) whose build stopped", reclaimed)
+    return reclaimed
 
 
 def archives_root_for(user, *, create=False):
@@ -108,7 +191,7 @@ def _regular_file_inside(full, bound, archives_root):
     return real
 
 
-def _iter_result_files(job, bound, archives_root):
+def _iter_result_files(job, bound, archives_root, heartbeat=None):
     root = result_dir(job)
     if not root or not os.path.isdir(root) or os.path.islink(root):
         return
@@ -120,6 +203,8 @@ def _iter_result_files(job, bound, archives_root):
             if not os.path.islink(os.path.join(dirpath, name))
         ]
         for name in filenames:
+            if heartbeat is not None:
+                heartbeat.beat()
             full = os.path.join(dirpath, name)
             arc = _arcname(job, full)
             real = _regular_file_inside(full, bound, archives_root)
@@ -165,7 +250,7 @@ def _load_file_list(archive):
     return data
 
 
-def collect_members(archive):
+def collect_members(archive, heartbeat=None):
     """(realpath, arcname) pairs for the tar. Logs are added for a whole-job archive."""
     job = archive.job
     if job is None:
@@ -186,7 +271,7 @@ def collect_members(archive):
         file_members.append((real, arc))
 
     if isinstance(data, dict) and data.get("scope") == "result":
-        for real, arc in _iter_result_files(job, bound, archives_root):
+        for real, arc in _iter_result_files(job, bound, archives_root, heartbeat):
             add(real, arc)
         explicit = False
     elif isinstance(data, list):
@@ -244,17 +329,18 @@ def _manifest_bytes(archive, members):
     return json.dumps(payload, indent=2, ensure_ascii=False, default=str).encode("utf-8")
 
 
-def _mark_failed(archive, message):
+def _mark_failed(archive, message, heartbeat=None):
     job_id = archive.job_id
     text = "Job #{}: {}".format(job_id, message) if job_id else str(message)
-    FileArchive.objects.filter(pk=archive.pk).update(
+    rows = heartbeat.owned() if heartbeat is not None else FileArchive.objects.filter(pk=archive.pk)
+    rows.update(
         status=ARCHIVE_FAILED,
         comment=text[:500],
         job=None,
     )
 
 
-def _write_archive(archive, members):
+def _write_archive(archive, members, heartbeat=None):
     root = archives_root_for(archive.user, create=True)
     if not root:
         raise ArchiveBuildError("Archives folder is not available.")
@@ -264,7 +350,10 @@ def _write_archive(archive, members):
     final = os.path.join(root, filename)
     if not _inside(os.path.dirname(final), root) and os.path.dirname(final) != root:
         raise ArchiveBuildError("Archive path escaped the archives folder.")
-    partial = final + ".partial"
+    # Each builder writes its own partial file. A builder that lost its claim
+    # must not truncate or delete the file the new owner is writing.
+    token = heartbeat.token if heartbeat is not None else "local"
+    partial = "{}.{}.partial".format(final, token)
     try:
         with tarfile.open(partial, "w:gz") as tar:
             manifest = _manifest_bytes(archive, members)
@@ -275,20 +364,28 @@ def _write_archive(archive, members):
             for real, arc in members:
                 if not arc or arc.startswith("/") or ".." in arc.split("/"):
                     continue
-                tar.add(real, arcname=arc, recursive=False)
-        os.replace(partial, final)
+                if heartbeat is not None:
+                    heartbeat.beat()
+                info = tar.gettarinfo(real, arcname=arc)
+                if info.isreg():
+                    with open(real, "rb") as handle:
+                        tar.addfile(info, _BeatingReader(handle, heartbeat))
+                else:
+                    tar.addfile(info)
         digest = hashlib.md5()
-        with open(final, "rb") as handle:
+        with open(partial, "rb") as handle:
             for chunk in iter(lambda: handle.read(1024 * 1024), b""):
                 digest.update(chunk)
+        if heartbeat is not None and not heartbeat.owned().exists():
+            raise _BuildLost()
+        os.replace(partial, final)
         return final, digest.hexdigest()
     except Exception:
-        for leftover in (partial, final):
-            if os.path.lexists(leftover):
-                try:
-                    os.remove(leftover)
-                except OSError:
-                    pass
+        if os.path.lexists(partial):
+            try:
+                os.remove(partial)
+            except OSError:
+                pass
         raise
 
 
@@ -299,8 +396,10 @@ def build_archive(archive):
     Returns (path, error). A second caller finds the finished file, or hears
     that a build is already in progress.
     """
+    token = secrets.token_hex(8)
     claimed = FileArchive.objects.filter(pk=archive.pk, status=ARCHIVE_QUEUED).update(
-        status=ARCHIVE_WORKING
+        status=ARCHIVE_WORKING,
+        comment=_claim_text(token),
     )
     if not claimed:
         archive.refresh_from_db()
@@ -311,35 +410,37 @@ def build_archive(archive):
         if archive.status == ARCHIVE_WORKING:
             return None, "Archive is already being created. Check Archives in a moment."
         return None, (archive.comment or "Archive could not be created.")
+    heartbeat = _Heartbeat(archive.pk, token)
     try:
         archive.refresh_from_db()
-        members = collect_members(archive)
-        path, digest = _write_archive(archive, members)
+        members = collect_members(archive, heartbeat)
+        path, digest = _write_archive(archive, members, heartbeat)
+    except _BuildLost:
+        logger.warning("Archive %s was reclaimed by another builder", archive.pk)
+        return None, "Archive is already being created. Check Archives in a moment."
     except ArchiveBuildError as exc:
-        _mark_failed(archive, str(exc))
+        _mark_failed(archive, str(exc), heartbeat)
         return None, str(exc)
     except OSError as exc:
         logger.exception("Archive %s failed", archive.pk)
         message = str(exc) or "Could not create the archive."
-        _mark_failed(archive, message)
+        _mark_failed(archive, message, heartbeat)
         return None, message
     except Exception:
         logger.exception("Archive %s failed", archive.pk)
         message = "Could not create the archive."
-        _mark_failed(archive, message)
+        _mark_failed(archive, message, heartbeat)
         return None, message
-    updated = FileArchive.objects.filter(pk=archive.pk, status=ARCHIVE_WORKING).update(
+    updated = heartbeat.owned().update(
         status=ARCHIVE_DONE,
         archive_file=path,
         file_md5s=digest,
         comment="",
     )
     if not updated:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-        return None, "Archive could not be saved."
+        # Another builder owns the row now and writes the same file name.
+        # Leave the file: removing it could delete that builder's result.
+        return None, "Archive is already being created. Check Archives in a moment."
     archive.status = ARCHIVE_DONE
     archive.archive_file = path
     archive.file_md5s = digest
@@ -394,6 +495,8 @@ def present_archive(archive):
     archive.ui3_ready = summary["ready"]
     archive.ui3_name = summary["name"]
     archive.ui3_size = summary["size_label"]
+    # A build claim is bookkeeping, not a message for the reader.
+    archive.ui3_note = "" if _claim_time(archive.comment) is not None else (archive.comment or "")
     return archive
 
 
@@ -404,6 +507,7 @@ def process_queued_archives(limit=1):
     except (TypeError, ValueError):
         limit = 1
     limit = max(1, min(limit, 10))
+    reclaim_stale_archives()
     ids = list(
         FileArchive.objects.filter(status=ARCHIVE_QUEUED)
         .order_by("pk")
@@ -446,6 +550,7 @@ def kick_archive_builder():
 
             close_old_connections()
             try:
+                reclaim_stale_archives()
                 for _ in range(100):
                     if not FileArchive.objects.filter(status=ARCHIVE_QUEUED).exists():
                         break

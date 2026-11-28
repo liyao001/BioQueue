@@ -347,6 +347,67 @@ class SlurmRenderTests(unittest.TestCase):
         self.assertIn('bash "$BQ_PROTOCOL_465_scripts/run_cgap.sh"', rendered)
         self.assertIn("/data/plus.bw", rendered)
 
+    def test_bundle_path_after_a_flag_keeps_the_flag(self):
+        if not _DJANGO_OK:
+            self.skipTest("worker django deps unavailable: %s" % _DJANGO_ERR)
+        script = self._protocol_scripts(467)
+        workspace = tempfile.mkdtemp(prefix="bq-slurm-")
+        extras = {"body": "Rscript --file=%s -I%s\n" % (script, os.path.dirname(script))}
+        with patch.object(Slurm, "_run", return_value=(0, "Submitted batch job 79")):
+            Slurm.submit_job("Rscript", 15, 0, workspace=workspace, extras=extras)
+        with open(os.path.join(workspace, "15-0.sbatch")) as handle:
+            rendered = handle.read()
+        self.assertIn(
+            "Rscript --file=$BQ_PROTOCOL_467_scripts/run_cgap.sh -I$BQ_PROTOCOL_467_scripts",
+            rendered,
+        )
+
+    def test_large_local_bundle_is_not_embedded(self):
+        if not _DJANGO_OK:
+            self.skipTest("worker django deps unavailable: %s" % _DJANGO_ERR)
+        script = self._protocol_scripts(468)
+        workspace = tempfile.mkdtemp(prefix="bq-slurm-")
+        extras = {"body": "bash %s\n" % script}
+        with patch.object(Slurm, "MAX_EMBED_BYTES", 1), patch.object(
+            Slurm, "_run", return_value=(0, "Submitted batch job 80")
+        ):
+            cluster_id = Slurm.submit_job("bash", 16, 0, workspace=workspace, extras=extras)
+        self.assertEqual(str(cluster_id), "80")
+        with open(os.path.join(workspace, "16-0.sbatch")) as handle:
+            rendered = handle.read()
+        self.assertIn("bash %s" % script, rendered)
+        self.assertNotIn("base64 -d", rendered)
+
+    def test_large_remote_bundle_is_staged_by_rsync(self):
+        if not _DJANGO_OK:
+            self.skipTest("worker django deps unavailable: %s" % _DJANGO_ERR)
+        script = self._protocol_scripts(469)
+        workspace = tempfile.mkdtemp(prefix="bq-slurm-")
+        extras = {
+            "remote": {"host": "hpc", "user": "bob", "scripts_dir": "/tmp/scripts"},
+            "body": "bash %s\n" % script,
+        }
+        calls = []
+
+        def fake_run(argv, timeout=60, cwd=None, retries=3):
+            calls.append(argv)
+            if argv and argv[0] == "ssh" and "sbatch" in str(argv[-1]):
+                return 0, "Submitted batch job 81"
+            return 0, ""
+
+        with patch.object(Slurm, "MAX_EMBED_BYTES", 1), patch.object(Slurm, "_run", side_effect=fake_run):
+            cluster_id = Slurm.submit_job("bash", 17, 0, workspace=workspace, extras=extras)
+        self.assertEqual(str(cluster_id), "81")
+        with open(os.path.join(workspace, "17-0.sbatch")) as handle:
+            rendered = handle.read()
+        self.assertNotIn("base64 -d", rendered)
+        self.assertIn("BQ_PROTOCOL_469_scripts=/tmp/scripts/protocol_files/469/scripts", rendered)
+        self.assertIn("bash $BQ_PROTOCOL_469_scripts/run_cgap.sh", rendered)
+        rsyncs = [argv for argv in calls if argv and argv[0] == "rsync"]
+        self.assertTrue(
+            any(str(argv[-1]).endswith(":/tmp/scripts/protocol_files/469/scripts/") for argv in rsyncs)
+        )
+
     def test_submit_fails_when_protocol_scripts_are_missing(self):
         workspace = tempfile.mkdtemp(prefix="bq-slurm-")
         extras = {
@@ -1021,8 +1082,10 @@ class SlurmStatusAndFetchTests(unittest.TestCase):
         self.assertEqual(len(rsync_calls), 2)
         self.assertTrue(any("/work/9_0/" in str(part) for part in rsync_calls[0]))
         self.assertTrue(any("/work/9_1/" in str(part) for part in rsync_calls[1]))
-        self.assertEqual(rsync_calls[0][-1], dest + os.sep)
-        self.assertEqual(rsync_calls[1][-1], dest + os.sep)
+        # Each task lands in a scratch folder inside the job folder first.
+        for call in rsync_calls:
+            self.assertTrue(call[-1].startswith(os.path.join(dest, ".bq-task-")))
+        self.assertEqual([name for name in os.listdir(dest) if name.startswith(".bq-task-")], [])
 
     def test_parse_array_task_states_ignores_steps_and_bare_id(self):
         states = Slurm.parse_array_task_states(
@@ -1045,6 +1108,38 @@ class SlurmStatusAndFetchTests(unittest.TestCase):
                 "241895_3": "CANCELLED",
             },
         )
+
+    def test_array_tasks_that_write_the_same_name_keep_both_files(self):
+        dest = tempfile.mkdtemp(prefix="bq-fetch-clash-")
+
+        def fake_run(argv, timeout=60, cwd=None, retries=3):
+            joined = " ".join(str(p) for p in argv)
+            if argv and argv[0] == "rsync":
+                source, target = str(argv[-2]), str(argv[-1])
+                task = source.rstrip("/").rsplit("/", 1)[-1]
+                os.makedirs(os.path.join(target, "sample_" + task), exist_ok=True)
+                with open(os.path.join(target, "counts.tsv"), "w") as handle:
+                    handle.write(task)
+                with open(os.path.join(target, "sample_" + task, "x.bam"), "w") as handle:
+                    handle.write(task)
+                return (0, "")
+            if "nullglob" in joined and "/work" in joined:
+                return (0, "/work/9_0\n/work/9_1\n")
+            return (0, "")
+
+        with patch.object(Slurm, "_run", side_effect=fake_run):
+            ok = Slurm.fetch_results(
+                9,
+                extras={"remote": {"host": "h", "result_root": "/work"}, "fetch_dest": dest},
+            )
+        self.assertTrue(ok)
+        with open(os.path.join(dest, "counts.tsv")) as handle:
+            self.assertEqual(handle.read(), "9_0")
+        with open(os.path.join(dest, "9_1", "counts.tsv")) as handle:
+            self.assertEqual(handle.read(), "9_1")
+        self.assertTrue(os.path.isfile(os.path.join(dest, "sample_9_0", "x.bam")))
+        self.assertTrue(os.path.isfile(os.path.join(dest, "sample_9_1", "x.bam")))
+        self.assertEqual([name for name in os.listdir(dest) if name.startswith(".bq-task-")], [])
 
     def test_finished_array_task_is_copied_while_siblings_run(self):
         dest = tempfile.mkdtemp(prefix="bq-fetch-live-")
@@ -1074,7 +1169,7 @@ class SlurmStatusAndFetchTests(unittest.TestCase):
         self.assertTrue(any("/work/241895_1/" in str(part) for part in rsyncs[0]))
         self.assertFalse(any("/work/241895_2/" in str(part) for part in rsyncs[0]))
         self.assertTrue(any("/work/241895_2/" in str(part) for part in rsyncs[1]))
-        self.assertEqual(rsyncs[0][-1], dest + os.sep)
+        self.assertTrue(rsyncs[0][-1].startswith(os.path.join(dest, ".bq-task-")))
         self.assertEqual(extras["_fetched_array_tasks"], {"241895_1", "241895_2"})
 
     def test_task_that_left_the_queue_is_copied_from_sacct(self):

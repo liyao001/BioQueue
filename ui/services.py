@@ -1072,8 +1072,8 @@ def share_protocol(src, recipient):
         if step.env_id:
             env = _recipient_environment(step.env.name, recipient.id) or step.env
         _copy_step(step, dest, recipient, env)
-    _recompute_protocol_ver(dest)
     _copy_protocol_bundle(src.id, dest.id)
+    _recompute_protocol_ver(dest)
     return dest, added_envs, added_refs
 
 
@@ -1095,9 +1095,9 @@ def clone_protocol(src, name, user, copy_description=True, copy_shortcuts=False)
         )
     if copy_shortcuts:
         clone_shortcuts(src, dest, user)
-    if (getattr(dest, "template", "") or "").strip():
-        _recompute_protocol_ver(dest)
     _copy_protocol_bundle(src.id, dest.id)
+    # The version covers steps (or the template) and any stored scripts.
+    _recompute_protocol_ver(dest)
     return dest
 
 
@@ -1642,19 +1642,58 @@ def save_protocol_bundle_file(protocol, role, upload):
     data = upload.read()
     if len(data) > MAX_FILE_BYTES:
         raise ProtocolBundleError("File is too large (max 8 MB).")
-    return write_file(protocol.id, role, name, data)
+    stored = write_file(protocol.id, role, name, data)
+    # Scripts are part of what a job runs, so they are part of the version.
+    _recompute_protocol_ver(protocol)
+    return stored
 
 
 def delete_protocol_bundle_file(protocol, role, name):
     from QueueDB.protocol_bundle import delete_file
 
     delete_file(protocol.id, role, name)
+    _recompute_protocol_ver(protocol)
 
 
 def delete_protocol_bundle(protocol_id):
     from QueueDB.protocol_bundle import delete_bundle
 
     delete_bundle(protocol_id)
+
+
+class ProtocolDeleteError(ValueError):
+    """User-facing reason a protocol was not deleted."""
+
+
+def delete_protocol(proto):
+    """Delete a protocol, its jobs, and its stored files.
+
+    Jobs cascade with the protocol. A running or resource-locked job would be
+    orphaned, so the protocol stays until those jobs are stopped.
+    """
+    from django.db.models import ProtectedError
+
+    from QueueDB.models import blocking_live_jobs
+
+    live = blocking_live_jobs([proto])
+    if live:
+        job = min(live, key=lambda row: row.pk)
+        raise ProtocolDeleteError(
+            "Stop job #{} before deleting this protocol. {} job(s) using it are still active.".format(
+                job.pk, len(live)
+            )
+        )
+    protocol_id = proto.id
+    try:
+        with transaction.atomic():
+            proto.delete()
+    except LiveJobError as exc:
+        raise ProtocolDeleteError(str(exc)) from exc
+    except ProtectedError as exc:
+        raise ProtocolDeleteError(
+            "This protocol has archived jobs or files. Remove those archives first."
+        ) from exc
+    delete_protocol_bundle(protocol_id)
 
 
 def protocol_bundle_filename(name):
@@ -1821,17 +1860,26 @@ def import_protocol_bundle(user, raw):
     try:
         with transaction.atomic():
             proto, missing, env_notes = import_protocol_from_json(user, payload)
+            # A new protocol owns no files yet. Clear anything left under this
+            # id, which a database can hand out again after a rollback.
+            delete_bundle(proto.id)
             for name, data in scripts:
                 write_file(proto.id, "scripts", name, data)
             for name, data in assets:
                 write_file(proto.id, "assets", name, data)
             created = _import_bundle_references(delegate_for(user), references)
-        missing = [name for name in missing if name not in created]
-        return proto, missing, env_notes
-    except ProtocolBundleError as exc:
+            _recompute_protocol_ver(proto)
+    except Exception as exc:
+        # The protocol row rolled back. Its files are on disk, not in the
+        # transaction, and must go too, or a later protocol with this id
+        # would pick them up.
         if proto is not None:
             delete_bundle(proto.id)
-        raise ProtocolImportError(str(exc)) from exc
+        if isinstance(exc, ProtocolBundleError):
+            raise ProtocolImportError(str(exc)) from exc
+        raise
+    missing = [name for name in missing if name not in created]
+    return proto, missing, env_notes
 
 
 def _upload_is_zip(raw, name):
@@ -1844,7 +1892,13 @@ def import_protocol_from_upload(user, upload):
 
     if upload is None:
         raise ProtocolImportError("Choose a protocol file.")
-    raw = upload.read()
+    # Check the size before reading: read() loads the whole upload into memory.
+    size = getattr(upload, "size", None) or 0
+    if size > MAX_BUNDLE_BYTES:
+        raise ProtocolImportError("File is too large (max 32 MB).")
+    raw = upload.read(MAX_BUNDLE_BYTES + 1)
+    if len(raw) > MAX_BUNDLE_BYTES:
+        raise ProtocolImportError("File is too large (max 32 MB).")
     if _upload_is_zip(raw, getattr(upload, "name", "")):
         if len(raw) > MAX_BUNDLE_BYTES:
             raise ProtocolImportError("File is too large (max 32 MB).")
@@ -2926,6 +2980,35 @@ def page_results_picker_jobs(user, q, page=1, page_size=RESULTS_PICKER_PAGE_SIZE
         "previous_page_number": page - 1,
         "next_page_number": page + 1,
     }
+
+
+IGV_JOB_PAGE = 15
+
+
+def recent_igv_jobs(user, q="", page=1):
+    """One page of readable top-level jobs for the IGV track picker."""
+    delegate = delegate_for(user)
+    qs = owned_jobs(user, scope="all").filter(parent_job__isnull=True)
+    text = (q or "").strip()
+    if text.isdigit():
+        qs = qs.filter(Q(pk=int(text)) | Q(job_name__icontains=text))
+    elif text:
+        qs = qs.filter(job_name__icontains=text)
+    owner_id = getattr(delegate, "id", None)
+    try:
+        page_number = int(page)
+    except (TypeError, ValueError):
+        page_number = 1
+    job_page = Paginator(qs.order_by("-pk"), IGV_JOB_PAGE).get_page(page_number)
+    rows = [
+        {
+            "id": job.id,
+            "job_name": job.job_name,
+            "shared": job.user_id != owner_id,
+        }
+        for job in job_page.object_list
+    ]
+    return rows, job_page
 
 
 def create_jobs_batch(user, tsv_content, workspace=None):

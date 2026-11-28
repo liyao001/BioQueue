@@ -338,9 +338,13 @@ def protocol_delete(request, pk):
     if proto is None:
         return _forbidden(request)
     name = proto.name
-    protocol_id = proto.id
-    proto.delete()
-    services.delete_protocol_bundle(protocol_id)
+    try:
+        services.delete_protocol(proto)
+    except services.ProtocolDeleteError as exc:
+        if is_htmx(request):
+            return htmx_error(str(exc))
+        messages.error(request, str(exc))
+        return redirect(reverse("ui3:protocols") + "?select={}".format(pk))
     if is_htmx(request):
         ctx = _protocol_page_context(request)
         response = render(request, "ui3/protocols/_workspace.html", ctx)

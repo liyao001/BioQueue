@@ -195,6 +195,45 @@ def _user_folder(job, parent):
     return os.path.join(os.path.abspath(run_dir), str(job.user_id))
 
 
+def _rebase_paths(value, old_root, new_root):
+    """Copy of ``value`` with paths under ``old_root`` moved to ``new_root``."""
+    if isinstance(value, str):
+        if value == old_root:
+            return new_root
+        # LAST_OUTPUT_STRING joins several paths in one string.
+        return value.replace(old_root + os.sep, new_root + os.sep)
+    if isinstance(value, dict):
+        return {key: _rebase_paths(item, old_root, new_root) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return type(value)(_rebase_paths(item, old_root, new_root) for item in value)
+    return value
+
+
+def rebase_saved_outputs(job_id, old_folder, new_folder):
+    """Point a job's saved output mapping at its moved result folder.
+
+    The worker stores absolute output paths for resume. After the folder
+    moves, those paths would name files that are no longer there.
+    """
+    old_root = _abspath(old_folder).rstrip(os.sep)
+    new_root = _abspath(new_folder).rstrip(os.sep)
+    if not old_root or not new_root or old_root == new_root:
+        return False
+    try:
+        from worker import bases
+    except Exception:
+        logger.exception("Cannot load the output mapping helpers for job %s", job_id)
+        return False
+    saved = bases.load_output_dict(job_id)
+    if not saved:
+        return False
+    rebased = _rebase_paths(saved, old_root, new_root)
+    if rebased == saved:
+        return False
+    bases.save_output_dict(rebased, job_id)
+    return True
+
+
 def publish_child_outputs(child):
     """Move a finished array child's result folder under its parent.
 
@@ -233,6 +272,7 @@ def publish_child_outputs(child):
             shutil.rmtree(src, ignore_errors=True)
         else:
             shutil.move(src, dest)
+        rebase_saved_outputs(row.id, src, dest)
     if (row.result or "").replace("\\", "/").strip("/") != dest_rel and dest and os.path.isdir(dest):
         Job.objects.filter(pk=row.id).update(result=dest_rel, update_time=timezone.now())
     return parent

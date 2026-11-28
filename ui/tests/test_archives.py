@@ -244,6 +244,8 @@ class ArchiveTests(Ui3TestCase):
         self.assertContains(listed, reverse("ui3:archive_download", args=[archive.id]))
 
     def test_archive_whole_job_requires_files(self):
+        from unittest.mock import patch
+
         from ui.job_archive import process_queued_archives
 
         job = self.make_job()
@@ -253,7 +255,10 @@ class ArchiveTests(Ui3TestCase):
             {"scope": "job"},
         )
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(process_queued_archives(limit=5), 0)
+        # Logs come from the configured env.log folder, which on a real
+        # install can already hold <id>.log for this test's job id.
+        with patch("ui.job_archive._log_members", return_value=[]):
+            self.assertEqual(process_queued_archives(limit=5), 0)
         failed = FileArchive.objects.get(user=self.user)
         self.assertEqual(failed.status, ARCHIVE_FAILED)
         self.assertIn("No result files", failed.comment)
@@ -329,3 +334,75 @@ class ArchiveTests(Ui3TestCase):
         self.assertIn("results/hello.txt", self._tar_names(queued.archive_file))
         self.assertEqual(outside.status, ARCHIVE_FAILED)
         self.assertIsNone(outside.job_id)
+
+    def test_stalled_build_goes_back_to_the_queue(self):
+        import time
+
+        from ui.job_archive import (
+            STALE_BUILD_SECONDS,
+            _claim_text,
+            present_archive,
+            reclaim_stale_archives,
+        )
+        from ui.services import ARCHIVE_WORKING
+
+        def working(comment):
+            return FileArchive.objects.create(
+                user=self.user,
+                protocol=self.protocol,
+                protocol_ver="test",
+                inputs="",
+                files="[]",
+                file_md5s="ph",
+                job=self.make_job(),
+                status=ARCHIVE_WORKING,
+                comment=comment,
+            )
+
+        now = time.time()
+        stalled = working(_claim_text("aaaa", now - STALE_BUILD_SECONDS - 5))
+        live = working(_claim_text("bbbb", now - 10))
+        legacy = working(None)
+        self.assertEqual(present_archive(live).ui3_note, "")
+        self.assertEqual(reclaim_stale_archives(now=now), 2)
+        stalled.refresh_from_db()
+        live.refresh_from_db()
+        legacy.refresh_from_db()
+        self.assertEqual(stalled.status, ARCHIVE_QUEUED)
+        self.assertEqual(stalled.comment, "")
+        self.assertEqual(legacy.status, ARCHIVE_QUEUED)
+        self.assertEqual(live.status, ARCHIVE_WORKING)
+
+    def test_builder_that_lost_its_claim_does_not_finish(self):
+        from unittest.mock import patch
+
+        from ui import job_archive
+        from ui.services import ARCHIVE_WORKING
+
+        job = self.make_job()
+        archive = FileArchive.objects.create(
+            user=self.user,
+            protocol=self.protocol,
+            protocol_ver="test",
+            inputs="",
+            files=json.dumps({"scope": "result"}),
+            file_md5s="ph",
+            job=job,
+            status=ARCHIVE_QUEUED,
+        )
+
+        member = os.path.join(self._archive_dir, "member.txt")
+        with open(member, "w") as handle:
+            handle.write("x")
+
+        def taken(*args, **kwargs):
+            FileArchive.objects.filter(pk=archive.pk).update(comment=job_archive._claim_text("other"))
+            return [(member, "results/member.txt")]
+
+        with patch.object(job_archive, "collect_members", side_effect=taken):
+            path, error = job_archive.build_archive(archive)
+        self.assertIsNone(path)
+        self.assertIn("already being created", error)
+        archive.refresh_from_db()
+        self.assertEqual(archive.status, ARCHIVE_WORKING)
+        self.assertTrue(archive.comment.startswith(job_archive.CLAIM_PREFIX + "other:"))

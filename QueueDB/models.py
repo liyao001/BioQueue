@@ -1054,6 +1054,16 @@ def _recompute_protocol_ver(proto):
                 for s in steps
             ]
             payload = json.dumps(canon, separators=(",", ":"), ensure_ascii=False)
+        # Stored scripts and assets change what a step runs. A protocol with
+        # no files keeps the hash it had before bundles existed.
+        try:
+            from QueueDB.protocol_bundle import bundle_digest
+
+            digest = bundle_digest(proto.id)
+        except Exception:
+            digest = ""
+        if digest:
+            payload += "\nbundle:" + digest
         sig = hashlib.md5(payload.encode("utf-8")).hexdigest()
         if proto.ver != sig:
             proto.ver = sig

@@ -120,6 +120,27 @@ def list_files(protocol_id):
     return listed
 
 
+def bundle_digest(protocol_id):
+    """SHA-256 over every stored file's role, name, and contents. Empty when none."""
+    import hashlib
+
+    listed = list_files(protocol_id)
+    if not any(listed.values()):
+        return ""
+    digest = hashlib.sha256()
+    for role in ROLES:
+        for item in listed[role]:
+            path = resolve_file(protocol_id, role, item["name"])
+            if path is None:
+                continue
+            content = hashlib.sha256()
+            with open(path, "rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    content.update(chunk)
+            digest.update("{}/{}\0{}\n".format(role, item["name"], content.hexdigest()).encode("utf-8"))
+    return digest.hexdigest()
+
+
 def _file_count(protocol_id):
     listed = list_files(protocol_id)
     return sum(len(items) for items in listed.values())

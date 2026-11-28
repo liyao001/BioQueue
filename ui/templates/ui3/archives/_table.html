@@ -30,8 +30,8 @@
           {% if a.ui3_ready %}
           <a class="ui-btn ui-btn-primary" href="{% url 'ui3:archive_download' a.id %}">Download</a>
           <div class="font-mono text-xs break-all mt-1" title="{{ a.archive_file }}">{{ a.ui3_name }} · {{ a.ui3_size }}</div>
-          {% elif a.comment %}
-          <span class="text-xs break-words">{{ a.comment }}</span>
+          {% elif a.ui3_note %}
+          <span class="text-xs break-words">{{ a.ui3_note }}</span>
           {% else %}
           <span class="text-xs opacity-70">Not ready</span>
           {% endif %}
