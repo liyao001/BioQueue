@@ -1,5 +1,9 @@
 {% load ui3_tags %}
-<div id="archive-table" class="card bg-base-100 shadow-sm overflow-x-auto">
+<div id="archive-table" class="card bg-base-100 shadow-sm overflow-x-auto"
+     {% if archives_pending %}hx-get="{{ request.get_full_path }}" hx-trigger="every 5s" hx-swap="outerHTML"{% endif %}>
+  {% if archives_pending %}
+  <p class="px-4 pt-3 text-xs opacity-70" role="status">Archives in progress. This list updates every few seconds.</p>
+  {% endif %}
   <table class="table table-sm">
     <thead>
       <tr>

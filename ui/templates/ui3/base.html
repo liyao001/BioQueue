@@ -1606,6 +1606,29 @@
       var open = document.querySelector(".ui-combo.is-open");
       if (open) window.ui3.placeComboPanel(open);
     });
+    // Header menus (More, the account menu, plugin menus) are <details>.
+    // A click elsewhere or Escape closes them, and opening one closes the rest.
+    function closeHeaderMenus(except) {
+      document.querySelectorAll(".bq-header details[open]").forEach(function (menu) {
+        if (menu !== except) menu.removeAttribute("open");
+      });
+    }
+    document.addEventListener("click", function (evt) {
+      var inside = evt.target && evt.target.closest ? evt.target.closest(".bq-header details") : null;
+      closeHeaderMenus(inside);
+    });
+    document.addEventListener("toggle", function (evt) {
+      var menu = evt.target;
+      if (menu && menu.open && menu.matches && menu.matches(".bq-header details")) closeHeaderMenus(menu);
+    }, true);
+    document.addEventListener("keydown", function (evt) {
+      if (evt.key !== "Escape") return;
+      var open = document.querySelector(".bq-header details[open]");
+      if (!open) return;
+      closeHeaderMenus(null);
+      var summary = open.querySelector("summary");
+      if (summary) summary.focus();
+    });
   </script>
   {% block extra_js %}{% endblock %}
 </body>

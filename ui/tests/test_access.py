@@ -68,28 +68,25 @@ class CrossAccessPageTests(Ui3TestCase):
 
         blank = self.client.post(
             reverse("ui3:cross_access_create"),
-            {"username": "bob"},
+            {"username": ""},
             HTTP_HX_REQUEST="true",
         )
         self.assertEqual(blank.status_code, 400)
-        self.assertContains(blank, "Allow read or write", status_code=400)
         self.assertFalse(CrossAccess.objects.filter(user=self.user, grantee=self.other).exists())
 
     def test_repeat_create_updates_the_same_row(self):
+        CrossAccess.objects.create(user=self.user, grantee=self.other, allow_read=0, allow_write=1)
         self.login()
-        self.client.post(
-            reverse("ui3:cross_access_create"),
-            {"username": "bob", "allow_read": "1"},
-            HTTP_HX_REQUEST="true",
-        )
         again = self.client.post(
             reverse("ui3:cross_access_create"),
-            {"username": "bob", "allow_read": "1", "allow_write": "1"},
+            {"username": "bob"},
             HTTP_HX_REQUEST="true",
         )
         self.assertEqual(again.status_code, 200)
         self.assertContains(again, "Updated access for bob")
         grant = CrossAccess.objects.get(user=self.user, grantee=self.other)
+        self.assertEqual(grant.allow_read, 1)
+        # The page no longer edits write; a stored value is left as it was.
         self.assertEqual(grant.allow_write, 1)
         self.assertEqual(CrossAccess.objects.filter(user=self.user, grantee=self.other).count(), 1)
 
@@ -125,18 +122,18 @@ class CrossAccessPageTests(Ui3TestCase):
         self.assertEqual(grant.allow_read, 1)
 
     def test_update_and_revoke(self):
-        grant = CrossAccess.objects.create(user=self.user, grantee=self.other, allow_read=1, allow_write=0)
+        grant = CrossAccess.objects.create(user=self.user, grantee=self.other, allow_read=0, allow_write=1)
         duplicate = CrossAccess.objects.create(user=self.user, grantee=self.other, allow_read=1, allow_write=1)
         self.login()
         response = self.client.post(
             reverse("ui3:cross_access_update", args=[grant.id]),
-            {"allow_read": "0"},
+            {"allow_read": "1"},
             HTTP_HX_REQUEST="true",
         )
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "read off")
+        self.assertContains(response, "read on")
         grant.refresh_from_db()
-        self.assertEqual(grant.allow_read, 0)
+        self.assertEqual(grant.allow_read, 1)
         self.assertFalse(CrossAccess.objects.filter(pk=duplicate.id).exists())
 
         missing = self.client.post(
@@ -156,3 +153,21 @@ class CrossAccessPageTests(Ui3TestCase):
     def test_service_rejects_a_grant_to_yourself(self):
         with self.assertRaises(CrossAccessError):
             grant_cross_access(self.user, "alice", allow_read=True)
+
+    def test_page_offers_read_and_revoke_only(self):
+        grant = CrossAccess.objects.create(user=self.user, grantee=self.other, allow_read=1, allow_write=0)
+        self.login()
+        page = self.client.get(reverse("ui3:cross_access"))
+        self.assertContains(page, "Can read")
+        self.assertContains(page, "Revoke")
+        self.assertNotContains(page, "Turn read off")
+        self.assertNotContains(page, "allow_write")
+        self.assertNotContains(page, "Write")
+        refused = self.client.post(
+            reverse("ui3:cross_access_update", args=[grant.id]),
+            {"allow_read": "0"},
+            HTTP_HX_REQUEST="true",
+        )
+        self.assertContains(refused, "revoke access instead", status_code=400)
+        grant.refresh_from_db()
+        self.assertEqual(grant.allow_read, 1)

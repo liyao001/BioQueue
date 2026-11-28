@@ -3,7 +3,7 @@
 Server-rendered UI for core BioQueue flows: **Jobs**, **Protocols**, **References**, **Workspaces**, and **Virtual Environments**.
 It is the default frontend (`/` redirects to `/ui/`). The Python package is still `ui3`. See [`CHANGELOG.md`](CHANGELOG.md).
 
-**Agents and new contributors:** start with [`AGENTS.md`](AGENTS.md) (layout, HTMX contract, how to add a page). Product leftovers are in [`TODO.md`](TODO.md).
+**Agents and new contributors:** start with the repository [`AGENTS.md`](../AGENTS.md) (architecture, where to start, tests). Product leftovers are in [`TODO.md`](TODO.md).
 
 ## Why Tailwind + DaisyUI (not Chakra)
 

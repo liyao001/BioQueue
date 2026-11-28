@@ -55,11 +55,12 @@ def cross_access_list(request):
 @require_POST
 def cross_access_create(request):
     try:
+        # A grant lets the account read your jobs. The stored write flag has
+        # no effect on permissions, so the page does not offer it.
         grant, created = services.grant_cross_access(
             request.user,
             request.POST.get("username") or "",
-            allow_read=request.POST.get("allow_read") == "1",
-            allow_write=request.POST.get("allow_write") == "1",
+            allow_read=True,
         )
     except services.CrossAccessError as exc:
         return _error(request, exc)
@@ -77,15 +78,11 @@ def cross_access_update(request, pk):
     if grant is None:
         return _forbidden(request)
     try:
-        changed = False
-        if "allow_read" in request.POST:
-            services.set_cross_access_flag(grant, "allow_read", _flag(request, "allow_read"))
-            changed = True
-        if "allow_write" in request.POST:
-            services.set_cross_access_flag(grant, "allow_write", _flag(request, "allow_write"))
-            changed = True
-        if not changed:
-            raise services.CrossAccessError("Choose read or write.")
+        if "allow_read" not in request.POST:
+            raise services.CrossAccessError("Choose whether this account can read your jobs.")
+        if not _flag(request, "allow_read"):
+            raise services.CrossAccessError("To stop sharing, revoke access instead.")
+        services.set_cross_access_flag(grant, "allow_read", True)
     except services.CrossAccessError as exc:
         return _error(request, exc)
     message = "Updated access for {} ({}).".format(

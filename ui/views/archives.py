@@ -19,6 +19,10 @@ def archive_list(request):
     for archive in items:
         archive.ui3_status = services.archive_status_label(archive.status)
         present_archive(archive)
+    # Queued and Working rows change on their own. The table polls until none are left.
+    pending = any(
+        archive.status in (services.ARCHIVE_QUEUED, services.ARCHIVE_WORKING) for archive in items
+    )
     return render_htmx(
         request,
         "ui3/archives/list.html",
@@ -32,6 +36,7 @@ def archive_list(request):
             "page_size": page.paginator.per_page,
             "page_size_choices": (12, 24, 36, 48),
             "item_label": "archive",
+            "archives_pending": pending,
         },
     )
 

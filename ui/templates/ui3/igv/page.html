@@ -2,7 +2,10 @@
 {% load static %}
 {% block title %}Genome browser – BioQueue{% endblock %}
 {% block extra_head %}
-<script src="https://cdn.jsdelivr.net/npm/igv@3.8.10/dist/igv.min.js"></script>
+{# Pinned version. Update the integrity hash with the version. #}
+<script src="https://cdn.jsdelivr.net/npm/igv@3.8.10/dist/igv.min.js"
+        integrity="sha384-b/GRD1DJ3Dgldpe6xYBLC9PzuduzTcS8Mm+lklLhsxW/fSCZgZnEyZib80jgh1li"
+        crossorigin="anonymous" defer></script>
 {% endblock %}
 {% block content %}
 <div id="igv-app"
@@ -28,24 +31,24 @@
       <div class="flex items-center justify-between gap-2 mt-4 mb-1">
         <span class="text-sm font-medium">Tracks</span>
         <span class="inline-flex gap-1">
-          <button type="button" class="icon-btn" id="igv-copy" title="Copy a link to this session"><i class="fa-solid fa-link"></i></button>
-          <button type="button" class="icon-btn" id="igv-clear" title="Remove all tracks"><i class="fa-solid fa-xmark"></i></button>
+          <button type="button" class="icon-btn" id="igv-copy" title="Copy a link to this session" aria-label="Copy a link to this session"><i class="fa-solid fa-link" aria-hidden="true"></i></button>
+          <button type="button" class="icon-btn" id="igv-clear" title="Remove all tracks" aria-label="Remove all tracks"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>
         </span>
       </div>
       <div id="igv-tracks" class="text-sm opacity-70">No tracks yet.</div>
-      <p id="igv-note" class="text-xs mt-2 hidden"></p>
+      <p id="igv-note" class="text-xs mt-2 hidden" role="status" aria-live="polite"></p>
 
       <div class="mt-4">
         <div class="flex items-center justify-between gap-2 mb-1">
           <span class="text-sm font-medium">Sessions</span>
           <span class="inline-flex gap-1">
-            <button type="button" class="icon-btn" id="igv-export" title="Export this session"><i class="fa-solid fa-file-arrow-down"></i></button>
-            <button type="button" class="icon-btn" id="igv-import" title="Import a session file"><i class="fa-solid fa-file-arrow-up"></i></button>
-            <button type="button" class="icon-btn" id="igv-window" title="Open this session in a new window"><i class="fa-solid fa-up-right-from-square"></i></button>
+            <button type="button" class="icon-btn" id="igv-export" title="Export this session" aria-label="Export this session"><i class="fa-solid fa-file-arrow-down" aria-hidden="true"></i></button>
+            <button type="button" class="icon-btn" id="igv-import" title="Import a session file" aria-label="Import a session file"><i class="fa-solid fa-file-arrow-up" aria-hidden="true"></i></button>
+            <button type="button" class="icon-btn" id="igv-window" title="Open this session in a new window" aria-label="Open this session in a new window"><i class="fa-solid fa-up-right-from-square" aria-hidden="true"></i></button>
           </span>
         </div>
         <div class="flex gap-1">
-          <input id="igv-session-name" class="ui-input flex-1 min-w-0" type="text" maxlength="80" placeholder="Session name" autocomplete="off">
+          <input id="igv-session-name" class="ui-input flex-1 min-w-0" type="text" maxlength="80" placeholder="Session name" aria-label="Session name" autocomplete="off">
           <button type="button" class="ui-btn" id="igv-save">Save</button>
         </div>
         <p class="text-xs opacity-60 mt-1">Saved sessions stay in this browser. A downloaded file can be imported on another computer.</p>
@@ -72,6 +75,7 @@
         <input type="hidden" id="igv-current-job" name="job" value="">
         <input id="igv-file-filter" class="ui-input w-full" type="search" name="fq" value=""
                placeholder="Filter files in the selected job"
+               aria-label="Filter files in the selected job"
                hx-get="{% url 'ui3:igv_files' %}"
                hx-trigger="input changed delay:250ms, search"
                hx-target="#igv-file-results"
@@ -83,12 +87,12 @@
     </aside>
 
     <div class="min-w-0">
-      <p id="igv-error" class="hidden alert alert-error mb-3 text-sm"></p>
+      <p id="igv-error" class="hidden alert alert-error mb-3 text-sm" role="alert"></p>
       <div id="igv-browser" class="igv-browser" role="region" aria-label="IGV genome browser"></div>
     </div>
   </div>
 </div>
 {% endblock %}
 {% block extra_js %}
-<script src="{% static 'ui3/igv.js' %}"></script>
+<script src="{% static 'ui3/igv.js' %}" defer></script>
 {% endblock %}

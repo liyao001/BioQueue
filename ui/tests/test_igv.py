@@ -78,6 +78,14 @@ class IgvBrowserTests(Ui3TestCase):
         self.assertContains(page, "Export this session")
         self.assertContains(page, 'id="igv-save"')
         self.assertContains(page, 'id="igv-window"')
+        # The pinned CDN build is checked, and both scripts run in order after parsing.
+        self.assertContains(page, 'integrity="sha384-')
+        self.assertContains(page, 'crossorigin="anonymous" defer')
+        self.assertContains(page, "ui3/igv.js\" defer")
+        self.assertContains(page, 'id="igv-note" class="text-xs mt-2 hidden" role="status" aria-live="polite"')
+        self.assertContains(page, 'aria-label="Remove all tracks"')
+        # Picking another job clears the old file filter.
+        self.assertContains(page, "getElementById('igv-file-filter'); if(filter) filter.value='';")
         self.assertContains(page, 'id="igv-session-file"')
         self.assertContains(page, "igv@3.8.10/dist/igv.min.js")
         script = (Path(__file__).resolve().parents[1] / "static" / "ui3" / "igv.js").read_text()

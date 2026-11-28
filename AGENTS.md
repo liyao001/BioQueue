@@ -10,7 +10,7 @@ Jobs can execute locally or through Slurm, LSF, Torque/PBS, or HTCondor.
 
 Read `README.md` for the product overview and setup. The current default stack is
 **QueueDB + ui + worker**. Before changing ui, read
-[`ui/AGENTS.md`](ui/AGENTS.md) for its UI patterns and contribution rules.
+[`ui/README.md`](ui/README.md) for its scope, CSS build, and tests.
 
 ## Architecture and execution flow
 
@@ -96,7 +96,7 @@ use this module; keep their interpretation consistent.
   `ui/views/plugins/` and are remounted by `ui.plugins.legacy`. Trace imports
   before changing shared behavior or assuming an older module is unused.
 - Keep site-specific additions in the ui plugin hooks (`UI3_PLUGINS` or
-  `ui/plugins/local/`); see `ui/AGENTS.md`.
+  `ui/plugins/local/`); see `ui/README.md`.
 
 ## Configuration and verification
 
@@ -133,7 +133,7 @@ to the behavior. Avoid running a production worker merely to verify a change: it
 can claim real queued jobs.
 
 After CSS source changes or templates that need newly generated classes, rebuild
-the checked-in stylesheet as described in `ui/AGENTS.md`:
+the checked-in stylesheet (after `npm ci` in `ui/`):
 
 ```bash
 cd ui

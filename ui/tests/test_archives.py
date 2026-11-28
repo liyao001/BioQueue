@@ -406,3 +406,26 @@ class ArchiveTests(Ui3TestCase):
         archive.refresh_from_db()
         self.assertEqual(archive.status, ARCHIVE_WORKING)
         self.assertTrue(archive.comment.startswith(job_archive.CLAIM_PREFIX + "other:"))
+
+    def test_list_polls_only_while_an_archive_is_unfinished(self):
+        from ui.services import ARCHIVE_DONE
+
+        archive = FileArchive.objects.create(
+            user=self.user,
+            protocol=self.protocol,
+            protocol_ver="test",
+            inputs="",
+            files="[]",
+            file_md5s="ph",
+            job=self.make_job(),
+            status=ARCHIVE_QUEUED,
+        )
+        self.login()
+        pending = self.client.get(reverse("ui3:archives"))
+        self.assertContains(pending, 'hx-trigger="every 5s"')
+        partial = self.client.get(reverse("ui3:archives") + "?page=1", HTTP_HX_REQUEST="true")
+        self.assertNotContains(partial, "<html")
+        self.assertContains(partial, 'hx-get="{}?page=1"'.format(reverse("ui3:archives")))
+        FileArchive.objects.filter(pk=archive.pk).update(status=ARCHIVE_DONE)
+        settled = self.client.get(reverse("ui3:archives"), HTTP_HX_REQUEST="true")
+        self.assertNotContains(settled, "every 5s")

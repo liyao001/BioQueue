@@ -3763,12 +3763,13 @@ def _collapse_cross_access(owner_id, grantee_id, keep_id):
     CrossAccess.objects.filter(user_id=owner_id, grantee_id=grantee_id).exclude(pk=keep_id).delete()
 
 
-def grant_cross_access(user, username, allow_read=True, allow_write=False):
+def grant_cross_access(user, username, allow_read=True, allow_write=None):
     """
     Let another account use this account's jobs.
 
     The grantee is that user's profile delegate, which is the id the job list
-    and the worker check. Returns (grant, created).
+    and the worker check. Returns (grant, created). ``allow_write`` None keeps
+    an existing grant's stored write flag (no permission check reads it).
     """
     owner = delegate_for(user)
     try:
@@ -3779,13 +3780,13 @@ def grant_cross_access(user, username, allow_read=True, allow_write=False):
     if grantee.id == owner.id:
         raise CrossAccessError("That account already owns these jobs.")
     read = _access_bit(allow_read)
-    write = _access_bit(allow_write)
-    if not read and not write:
-        raise CrossAccessError("Allow read or write access.")
     with transaction.atomic():
         rows = list(
             CrossAccess.objects.filter(user=owner, grantee=grantee).order_by("id")
         )
+        write = _access_bit(allow_write) if allow_write is not None else (rows[0].allow_write if rows else 0)
+        if not read and not write:
+            raise CrossAccessError("Allow read or write access.")
         if rows:
             grant = rows[0]
             grant.allow_read = read
@@ -3809,6 +3810,10 @@ def set_cross_access_flag(grant, name, allowed):
     if name not in ("allow_read", "allow_write"):
         raise CrossAccessError("Unknown access flag.")
     value = _access_bit(allowed)
+    other = "allow_write" if name == "allow_read" else "allow_read"
+    if not value and not getattr(grant, other):
+        # A grant with both off looks revoked but stays listed. Revoke it instead.
+        raise CrossAccessError("Read and write cannot both be off. Revoke access instead.")
     with transaction.atomic():
         setattr(grant, name, value)
         grant.save(update_fields=[name])
@@ -3824,6 +3829,4 @@ def revoke_cross_access(grant):
 
 
 def cross_access_summary(grant):
-    read = "read on" if grant.allow_read else "read off"
-    write = "write on" if grant.allow_write else "write off"
-    return "{}, {}".format(read, write)
+    return "read on" if grant.allow_read else "read off"

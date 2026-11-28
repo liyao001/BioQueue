@@ -73,10 +73,17 @@
   <h2 class="text-lg font-semibold">Agent token</h2>
   <p class="text-sm opacity-70 mt-1">Send this key as <code class="text-xs">Authorization: Bearer …</code> to <code class="text-xs">/api/v1/</code>. A repeated create with the same <code class="text-xs">Idempotency-Key</code> does not make a second job.</p>
   {% if agent_profile %}
-    <label class="form-control mt-3">
-      <div class="label"><span class="label-text">API key</span></div>
-      <input class="ui-input w-full font-mono" type="text" readonly value="{{ agent_profile.api_key }}" spellcheck="false" autocomplete="off">
-    </label>
+    <div class="form-control mt-3">
+      <label class="label" for="agent-api-key"><span class="label-text">API key</span></label>
+      <div class="flex gap-2">
+        <input id="agent-api-key" class="ui-input flex-1 min-w-0 font-mono" type="password" readonly
+               value="{{ agent_profile.api_key }}" spellcheck="false" autocomplete="off">
+        <button type="button" class="ui-btn" aria-controls="agent-api-key"
+                onclick="var box=document.getElementById('agent-api-key'); var show=box.type==='password'; box.type=show?'text':'password'; this.textContent=show?'Hide':'Show';">Show</button>
+        <button type="button" class="ui-btn"
+                onclick="var box=document.getElementById('agent-api-key'); var btn=this; var done=function(){ btn.textContent='Copied'; setTimeout(function(){ btn.textContent='Copy'; }, 1500); }; if (navigator.clipboard &amp;&amp; navigator.clipboard.writeText) { navigator.clipboard.writeText(box.value).then(done, function(){ window.prompt('Copy the API key', box.value); }); } else { window.prompt('Copy the API key', box.value); }">Copy</button>
+      </div>
+    </div>
     <form method="post" action="{% url 'ui3:account' %}" class="mt-3 flex justify-end"
           onsubmit="return confirm('Rotate the agent token? Agents using the current key will be rejected.');">
       {% csrf_token %}

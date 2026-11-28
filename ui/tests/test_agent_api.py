@@ -362,6 +362,8 @@ class AgentApiTests(Ui3TestCase):
         page = self.client.get(reverse("ui3:account"))
         self.assertContains(page, profile.api_key)
         self.assertNotContains(page, lab_key)
+        # Masked until Show is pressed.
+        self.assertContains(page, 'id="agent-api-key" class="ui-input flex-1 min-w-0 font-mono" type="password"')
         created = self.client.post(
             reverse("agent_api:jobs"),
             data=json.dumps({"job_name": "for-lab", "protocol": self.protocol.id}),

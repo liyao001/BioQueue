@@ -4,7 +4,7 @@
           hx-get="{% url 'ui3:igv_files' %}?job={{ job.id }}"
           hx-target="#igv-file-results"
           hx-swap="innerHTML"
-          onclick="var box=document.getElementById('igv-current-job'); if(box) box.value='{{ job.id }}';">
+          onclick="var box=document.getElementById('igv-current-job'); if(box) box.value='{{ job.id }}'; var filter=document.getElementById('igv-file-filter'); if(filter) filter.value='';">
     #{{ job.id }} {{ job.job_name }}{% if job.shared %} <span class="opacity-50">(shared)</span>{% endif %}
   </button>
   {% empty %}

@@ -202,6 +202,8 @@
 
   function toTrackConfig(desc) {
     var config = {
+      // Labels repeat when a job has a.bam and b/a.bam. The id does not.
+      id: trackKey(desc),
       name: desc.label || desc.name,
       url: desc.url,
       format: desc.format
@@ -445,12 +447,23 @@
     });
     saveSession(session);
     renderChrome();
-    if (browser && item) {
-      try {
-        var found = browser.findTracks("name", item.label);
-        found.forEach(function (track) { browser.removeTrack(track); });
-      } catch (e) { /* the side list is already updated */ }
+    if (!browser || !item) return;
+    var found = [];
+    try {
+      found = browser.findTracks(function (track) {
+        var config = (track && track.config) || {};
+        return track.id === key || config.id === key;
+      }) || [];
+    } catch (e) {
+      found = [];
     }
+    if (!found.length) {
+      // Not matched by id, for example a viewer built by an older page.
+      // Redraw from the session instead of guessing by label.
+      createBrowser();
+      return;
+    }
+    found.forEach(function (track) { browser.removeTrack(track); });
   }
 
   function renderChrome(notes) {
@@ -478,7 +491,7 @@
       list.innerHTML = session.tracks.map(function (track) {
         var title = "#" + track.job + (track.job_name ? " " + track.job_name : "") + " — " + (track.name || track.label || "track");
         return '<div class="igv-track"><span class="break-all">' + esc(title) + '</span>' +
-          '<button type="button" class="icon-btn" title="Remove track" data-igv-remove="' + esc(trackKey(track)) + '">' +
+          '<button type="button" class="icon-btn" title="Remove track" aria-label="Remove ' + esc(title) + '" data-igv-remove="' + esc(trackKey(track)) + '">' +
           '<i class="fa-solid fa-xmark"></i></button></div>';
       }).join("");
     }
@@ -751,12 +764,18 @@
       return '<div class="igv-track"><span class="break-all">' + esc(item.name) +
         ' <span class="opacity-50">' + count + '</span></span>' +
         '<span class="inline-flex">' +
-        '<button type="button" class="icon-btn" title="Load" data-igv-session="' + id + '" data-igv-session-action="load"><i class="fa-solid fa-folder-open"></i></button>' +
-        '<button type="button" class="icon-btn" title="Open in a new window" data-igv-session="' + id + '" data-igv-session-action="window"><i class="fa-solid fa-up-right-from-square"></i></button>' +
-        '<button type="button" class="icon-btn" title="Export" data-igv-session="' + id + '" data-igv-session-action="export"><i class="fa-solid fa-file-arrow-down"></i></button>' +
-        '<button type="button" class="icon-btn" title="Delete saved session" data-igv-session="' + id + '" data-igv-session-action="delete"><i class="fa-solid fa-trash"></i></button>' +
+        sessionButton(id, item.name, "load", "Load", "fa-folder-open") +
+        sessionButton(id, item.name, "window", "Open in a new window", "fa-up-right-from-square") +
+        sessionButton(id, item.name, "export", "Export", "fa-file-arrow-down") +
+        sessionButton(id, item.name, "delete", "Delete saved session", "fa-trash") +
         '</span></div>';
     }).join("");
+  }
+
+  function sessionButton(id, name, action, label, icon) {
+    return '<button type="button" class="icon-btn" title="' + esc(label) + '" aria-label="' +
+      esc(label + ": " + name) + '" data-igv-session="' + id + '" data-igv-session-action="' + action +
+      '"><i class="fa-solid ' + icon + '" aria-hidden="true"></i></button>';
   }
 
   function setNote(text) {
