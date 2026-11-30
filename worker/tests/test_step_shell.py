@@ -9,6 +9,7 @@ _DJANGO_OK, _DJANGO_ERR = setup_django()
 
 if _DJANGO_OK:
     import numpy as np
+
     from worker.step import _Step
 else:
     np = None  # type: ignore
@@ -58,6 +59,37 @@ class ShellStepTests(unittest.TestCase):
         values = {"umi": "{{UMI_LEN||6}}", "UMI_LEN": "8", "ref": "{{genome}}", "genome": "/ref.fa"}
         self.assertEqual(_Step._special_parameter_map("{{umi}} {{ref}}", values), "8 /ref.fa")
 
+    def test_reference_default_resolves_from_the_step_and_from_the_job_value(self):
+        text = "{{GenomeFasta||{{HG38_PRIMARY_FA}}}}"
+        refs = {"HG38_PRIMARY_FA": "/refs/hg38.fa"}
+        self.assertEqual(_Step._special_parameter_map(text, refs), "/refs/hg38.fa")
+        self.assertEqual(
+            _Step._special_parameter_map(text, dict(refs, GenomeFasta="")),
+            "/refs/hg38.fa",
+        )
+        self.assertEqual(
+            _Step._special_parameter_map(text, dict(refs, GenomeFasta="{{HG38_PRIMARY_FA}}")),
+            "/refs/hg38.fa",
+        )
+        self.assertEqual(
+            _Step._special_parameter_map(text, dict(refs, GenomeFasta="/custom.fa")),
+            "/custom.fa",
+        )
+
+    def test_or_true_glob_is_tokenized_and_run_as_shell(self):
+        run_folder = tempfile.mkdtemp(prefix="bq-step-")
+        step = _Step("rm", "pybedtools*.tmp || true", "", "h", None, 0, "", _settings())
+        step.translate_step_to_runnable(_job(run_folder))
+        self.assertEqual(step.command, ["rm", "pybedtools*.tmp", "||", "true"])
+        self.assertEqual(step.run_as_shell, 1)
+
+    def test_parameter_default_is_not_a_shell_operator(self):
+        run_folder = tempfile.mkdtemp(prefix="bq-step-")
+        step = _Step("fastp", "--umi_len={{UMI_LEN||6}} -i in.fq", "", "h", None, 0, "", _settings())
+        step.translate_step_to_runnable(_job(run_folder))
+        self.assertEqual(step.command, ["fastp", "--umi_len=6", "-i", "in.fq"])
+        self.assertEqual(step.run_as_shell, 0)
+
     def test_is_shell_from_software_name(self):
         step = _Step("__SHELL__", "echo hi", "", "h", None, 0, "", _settings())
         self.assertTrue(step.is_shell)
@@ -93,15 +125,49 @@ class ShellStepTests(unittest.TestCase):
         self.assertIn("\npython run.py", step.shell_script)
         self.assertTrue(step.shell_script.rstrip().endswith("conda deactivate"))
 
+    def test_bundle_paths_expand_to_stored_files(self):
+        from types import SimpleNamespace
+
+        from QueueDB.protocol_bundle import delete_bundle, resolve_file, write_file
+
+        protocol_id = 4242
+        write_file(protocol_id, "scripts", "deconv.sh", b"echo bundle\n")
+        write_file(protocol_id, "assets", "regions.csv", b"a,b\n")
+        self.addCleanup(lambda: delete_bundle(protocol_id))
+        run_folder = tempfile.mkdtemp(prefix="bq-step-")
+        job = _job(run_folder)
+        job.job_protocol = SimpleNamespace(id=protocol_id)
+        step = _Step(
+            "__SHELL__",
+            "bash {{Script:deconv.sh}} assets/regions.csv",
+            "",
+            "h",
+            None,
+            0,
+            "bash scripts/deconv.sh --version",
+            _settings(),
+        )
+        step.translate_step_to_runnable(job)
+        script_path = resolve_file(protocol_id, "scripts", "deconv.sh")
+        asset_path = resolve_file(protocol_id, "assets", "regions.csv")
+        self.assertIn("bash " + script_path + " " + asset_path, step.shell_script)
+        self.assertNotIn("{{Script:", step.shell_script)
+        self.assertIn("bash " + script_path + " --version", step.version_check)
+
     def test_output_placeholder_keeps_colon(self):
-        step = _Step("echo", "{{Output:1-1}}", "", "h", None, 0, "", _settings())
         mapped = _Step._output_file_map("use {{Output:1-1}}", {1: ["/tmp/a.fq"]})
         self.assertEqual(mapped, "use /tmp/a.fq")
         untouched = _Step._output_file_map("use {{Output:2-1}}", {1: ["/tmp/a.fq"]})
         self.assertEqual(untouched, "use {{Output:2-1}}")
 
     def test_parent_wait_includes_resourcelock(self):
-        from QueueDB.models import _JS_FINISHED, _JS_INTERRUPTED, _JS_RESOURCELOCK, _JS_RUNNING, _JS_WRONG
+        from QueueDB.models import (
+            _JS_FINISHED,
+            _JS_INTERRUPTED,
+            _JS_RESOURCELOCK,
+            _JS_RUNNING,
+            _JS_WRONG,
+        )
 
         self.assertEqual(_Step._parent_job_wait_state(_JS_FINISHED), "ready")
         self.assertEqual(_Step._parent_job_wait_state(_JS_RESOURCELOCK), "wait")

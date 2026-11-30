@@ -1,16 +1,26 @@
+import json
+
 from django.contrib import messages
 from django.http import HttpResponse, HttpResponseBadRequest, HttpResponseForbidden
 from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.views.decorators.http import require_http_methods, require_POST
 
-import json
-
 from QueueDB.models import ProtocolList, Step, _recompute_protocol_ver
 
-from ..decorators import ui3_login_required
-from ..http import combo_query, delegate_for, htmx_error, int_or_none, is_htmx, list_params, querystring, render_htmx, with_toast
 from .. import services
+from ..decorators import ui3_login_required
+from ..http import (
+    combo_query,
+    delegate_for,
+    htmx_error,
+    int_or_none,
+    is_htmx,
+    list_params,
+    querystring,
+    render_htmx,
+    with_toast,
+)
 
 
 def _forbidden(request, message="Protocol not found or not accessible."):
@@ -25,21 +35,13 @@ def _editor_chrome(selected=None):
             "editor_url": reverse("ui3:protocol_template_create_edit"),
             "editor_form": "#protocol-template-create-form",
             "editor_submit_label": "Create protocol",
-            "editor_hint": (
-                "Draft changes stay on this page until you create the protocol. "
-                "Environments use their names so exported templates can use matching "
-                "environments on another installation."
-            ),
+            "editor_hint": "The draft is stored when you select Create protocol.",
         }
     return {
         "editor_url": reverse("ui3:protocol_template_edit", args=[selected.id]),
         "editor_form": "#protocol-meta-form",
         "editor_submit_label": "Save protocol",
-        "editor_hint": (
-            "Changes are saved only when you select Save protocol. "
-            "Environments use their names so exported templates can use matching "
-            "environments on another installation."
-        ),
+        "editor_hint": "Changes are stored when you select Save protocol.",
     }
 
 
@@ -73,6 +75,7 @@ def _protocol_page_context(request, selected=None):
         "page_size": page.paginator.per_page,
         "page_size_choices": (12, 24, 36, 48),
         "item_label": "protocol",
+        "bundle_files": services.list_protocol_bundle(selected),
     }
     ctx.update(services.template_context(selected))
     if ctx["template_active"]:
@@ -102,6 +105,7 @@ def _template_create_context(request, document, form=None, error=None, mode="vis
         "form": form or {},
         "token_list": services.autocomplete_tokens(request.user),
         "selected": None,
+        "starters": services.template_starters(),
     }
     ctx.update(services.template_editor_context(
         document, environments, mode, preview_samples=_preview_count(request),
@@ -210,16 +214,16 @@ def protocol_create(request):
 @require_http_methods(["GET", "POST"])
 def protocol_template_create(request):
     if request.method == "GET":
-        return render(
-            request,
-            "ui3/protocols/new_template.html",
-            _template_create_context(request, services.blank_template_document()),
-        )
+        starter = (request.GET.get("example") or "blank").strip()
+        document, description = services.template_starter(starter)
+        ctx = _template_create_context(request, document, form={"description": description})
+        ctx["starter"] = starter
+        return render(request, "ui3/protocols/new_template.html", ctx)
     raw = request.POST.get("template") or ""
     name = (request.POST.get("name") or "").strip()
     document = None
     try:
-        document = services.read_template_form(request.POST)
+        document = services.apply_posted_block_names(services.read_template_form(request.POST), request.POST)
         template = services.normalize_template(document)
         user = delegate_for(request.user)
         services.resolve_template_environments(json.loads(template), user.id)
@@ -252,6 +256,7 @@ def protocol_template_create_edit(request):
             document, action, request.POST.get("editor_path", ""), request.POST.get("editor_block_name", ""),
             _posted_rename(request),
         )
+        document = services.apply_posted_block_names(document, request.POST)
         mode = "json" if action in ("show_json", "format") else "visual"
         context = _template_create_context(request, document, form=request.POST, mode=mode)
     except (ValueError, TypeError, KeyError, IndexError, services.ProtocolTemplateError) as exc:
@@ -274,9 +279,11 @@ def protocol_update(request, pk):
     if "description" in request.POST:
         proto.description = request.POST.get("description") or None
     if "template" in request.POST:
+        document = None
         try:
             incoming = request.POST.get("template") or ""
-            proto.template = services.normalize_template(services.read_template_form(request.POST)) if incoming.strip() else ""
+            document = services.apply_posted_block_names(services.read_template_form(request.POST), request.POST)
+            proto.template = services.normalize_template(document) if incoming.strip() else ""
             if proto.template:
                 services.resolve_template_environments(json.loads(proto.template), proto.user_id)
         except json.JSONDecodeError:
@@ -285,7 +292,7 @@ def protocol_update(request, pk):
             return HttpResponseBadRequest("Template is not valid JSON.")
         except services.ProtocolTemplateError as exc:
             if is_htmx(request):
-                return htmx_error(str(exc))
+                return _template_save_error(request, proto, document, str(exc))
             return HttpResponseBadRequest(str(exc))
         except (ValueError, TypeError, KeyError, IndexError) as exc:
             return htmx_error("Invalid template field: {}".format(exc)) if is_htmx(request) else HttpResponseBadRequest("Invalid template field.")
@@ -301,6 +308,31 @@ def protocol_update(request, pk):
     return redirect("ui3:protocols")
 
 
+def _template_save_error(request, proto, document, message):
+    """Toast the error and redraw the editor so the failing entry is marked.
+
+    The draft is kept as posted. The redraw runs the same expansion check, so
+    the entry named in the message opens with the message beside it.
+    """
+    response = htmx_error(message)
+    if not isinstance(document, dict):
+        return response
+    try:
+        context = services.template_editor_context(
+            document, services.visible_environments(request.user),
+            "json" if request.POST.get("template_mode") == "json" else "visual",
+            preview_samples=_preview_count(request),
+        )
+    except (services.ProtocolTemplateError, ValueError, TypeError, KeyError, IndexError):
+        return response
+    context.update(_editor_chrome(proto))
+    context["selected"] = proto
+    editor = render(request, "ui3/protocols/_template_editor.html", context).content.decode("utf-8")
+    oob = editor.replace('<div id="template-editor"', '<div id="template-editor" hx-swap-oob="outerHTML"', 1)
+    response.content = response.content + oob.encode("utf-8")
+    return response
+
+
 @ui3_login_required
 @require_POST
 def protocol_template_edit(request, pk):
@@ -314,6 +346,7 @@ def protocol_template_edit(request, pk):
             document, action, request.POST.get("editor_path", ""), request.POST.get("editor_block_name", ""),
             _posted_rename(request),
         )
+        document = services.apply_posted_block_names(document, request.POST)
         mode = "json" if action in ("show_json", "format") else "visual"
         context = services.template_editor_context(
             document, services.visible_environments(request.user), mode, preview_samples=_preview_count(request),
@@ -332,7 +365,13 @@ def protocol_delete(request, pk):
     if proto is None:
         return _forbidden(request)
     name = proto.name
-    proto.delete()
+    try:
+        services.delete_protocol(proto)
+    except services.ProtocolDeleteError as exc:
+        if is_htmx(request):
+            return htmx_error(str(exc))
+        messages.error(request, str(exc))
+        return redirect(reverse("ui3:protocols") + "?select={}".format(pk))
     if is_htmx(request):
         ctx = _protocol_page_context(request)
         response = render(request, "ui3/protocols/_workspace.html", ctx)
@@ -364,6 +403,38 @@ def protocol_clone(request, pk):
         response.content = response.content + close.encode("utf-8")
         return with_toast(response, "Protocol cloned.")
     messages.success(request, "Protocol cloned.")
+    return redirect(reverse("ui3:protocols") + "?select={}".format(dest.id))
+
+
+@ui3_login_required
+@require_POST
+def protocol_convert_template(request, pk):
+    """Make a template copy of a step protocol. The original keeps its steps."""
+    proto = services.get_visible_protocol(request.user, pk)
+    if proto is None:
+        return _forbidden(request)
+    if (proto.template or "").strip():
+        message = "This protocol is already a template."
+        if is_htmx(request):
+            return htmx_error(message)
+        return HttpResponseBadRequest(message)
+    per_sample = request.POST.get("mode", "per_sample") != "once"
+    try:
+        dest, notes = services.convert_protocol_to_template(
+            request.user, proto, request.POST.get("name") or "", per_sample=per_sample,
+        )
+    except services.ProtocolTemplateError as exc:
+        message = "Could not convert: {}".format(exc)
+        if is_htmx(request):
+            return htmx_error(message)
+        messages.error(request, message)
+        return redirect(reverse("ui3:protocols") + "?select={}".format(proto.id))
+    message = " ".join(["Created template '{}'.".format(dest.name)] + notes)
+    if is_htmx(request):
+        ctx = _protocol_page_context(request, selected=dest)
+        response = render(request, "ui3/protocols/_workspace.html", ctx)
+        return with_toast(response, message)
+    messages.success(request, message)
     return redirect(reverse("ui3:protocols") + "?select={}".format(dest.id))
 
 
@@ -423,6 +494,72 @@ def protocol_export(request, pk):
     response = HttpResponse(body, content_type="application/json; charset=utf-8")
     response["Content-Disposition"] = 'attachment; filename="{}"'.format(filename.replace('"', ""))
     return response
+
+
+@ui3_login_required
+@require_http_methods(["GET"])
+def protocol_bundle_export(request, pk):
+    proto = services.get_visible_protocol(request.user, pk)
+    if proto is None:
+        return _forbidden(request)
+    body = services.protocol_bundle_bytes(proto, request.user)
+    filename = services.protocol_bundle_filename(proto.name)
+    response = HttpResponse(body, content_type="application/zip")
+    response["Content-Disposition"] = 'attachment; filename="{}"'.format(filename.replace('"', ""))
+    return response
+
+
+def _bundle_error(request, message):
+    if is_htmx(request):
+        return htmx_error(message)
+    messages.error(request, message)
+    return None
+
+
+@ui3_login_required
+@require_POST
+def protocol_bundle_upload(request, pk):
+    from QueueDB.protocol_bundle import ProtocolBundleError
+
+    proto = services.get_owned_protocol(request.user, pk)
+    if proto is None:
+        return _forbidden(request)
+    try:
+        name = services.save_protocol_bundle_file(proto, request.POST.get("role") or "", request.FILES.get("file"))
+    except ProtocolBundleError as exc:
+        failed = _bundle_error(request, str(exc))
+        if failed is not None:
+            return failed
+        return redirect(reverse("ui3:protocols") + "?select={}".format(pk))
+    ctx = _protocol_page_context(request, selected=proto)
+    if is_htmx(request):
+        response = render(request, "ui3/protocols/_detail.html", ctx)
+        return with_toast(response, "Saved {}.".format(name))
+    messages.success(request, "Saved {}.".format(name))
+    return redirect(reverse("ui3:protocols") + "?select={}".format(pk))
+
+
+@ui3_login_required
+@require_POST
+def protocol_bundle_delete_file(request, pk):
+    from QueueDB.protocol_bundle import ProtocolBundleError
+
+    proto = services.get_owned_protocol(request.user, pk)
+    if proto is None:
+        return _forbidden(request)
+    try:
+        services.delete_protocol_bundle_file(proto, request.POST.get("role") or "", request.POST.get("name") or "")
+    except ProtocolBundleError as exc:
+        failed = _bundle_error(request, str(exc))
+        if failed is not None:
+            return failed
+        return redirect(reverse("ui3:protocols") + "?select={}".format(pk))
+    ctx = _protocol_page_context(request, selected=proto)
+    if is_htmx(request):
+        response = render(request, "ui3/protocols/_detail.html", ctx)
+        return with_toast(response, "Removed the file.")
+    messages.success(request, "Removed the file.")
+    return redirect(reverse("ui3:protocols") + "?select={}".format(pk))
 
 
 @ui3_login_required

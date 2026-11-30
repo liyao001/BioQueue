@@ -9,15 +9,17 @@ from django.views.decorators.http import require_GET, require_http_methods, requ
 
 from QueueDB.models import JobStatus
 
+from .. import services
 from ..decorators import ui3_login_required
 from ..files import (
     MAX_FILE_NAME,
+    byte_range_response,
     delete_job_file_tree,
     delete_job_files,
     download_response,
     history_tokens_to_archive_paths,
-    listed_display_name,
     list_workspace_files,
+    listed_display_name,
     page_job_files,
     preview_mode_for,
     preview_response,
@@ -41,8 +43,7 @@ from ..http import (
     toast_html,
     with_toast,
 )
-from .. import services
-
+from ..job_archive import kick_archive_builder
 
 ADVANCED_KEYS = (
     "job_name_not",
@@ -88,6 +89,7 @@ def _job_list_context(request, extra_params=None):
     workspace_id = int_or_none(params.get("workspace"))
     jobs = list(page.object_list)
     services.shortcuts_for_jobs(request.user, jobs)
+    live_parents = services.parent_ids_with_live_jobs([job.id for job in jobs])
     step_map = services.protocol_steps_by_parent([j.protocol_id for j in jobs])
     delegate = delegate_for(request.user)
     staff = bool(getattr(request.user, "is_staff", False))
@@ -109,6 +111,7 @@ def _job_list_context(request, extra_params=None):
             if 0 <= idx < len(steps):
                 job.ui3_step_command = services.step_command_preview(steps[idx])
         job.ui3_can_write = staff or job.user_id == getattr(delegate, "id", None)
+        job.ui3_live_child = job.id in live_parents
     return {
         "page_obj": page,
         "paginator": paginator,
@@ -573,15 +576,8 @@ def workspace_uploads(request):
 @require_http_methods(["GET"])
 def job_results_picker(request):
     q = (request.GET.get("q") or "").strip()
-    if q.isdigit():
-        params = {"id": q, "scope": "own"}
-    elif q:
-        params = {"job_name": q, "scope": "own"}
-    else:
-        # Default: recent own jobs so the modal is usable without typing first.
-        params = {"scope": "own"}
-    own_jobs = list(services.search_jobs(request.user, params)[:20])
-    shared_jobs = list(services.shared_search_jobs(request.user, q, limit=20))
+    page = request.GET.get("page") or 1
+    picker_jobs, job_page = services.page_results_picker_jobs(request.user, q, page=page)
     selected_job = None
     job_id = int_or_none(request.GET.get("job"))
     files_page = None
@@ -605,8 +601,8 @@ def job_results_picker(request):
         "ui3/jobs/_results_picker_modal.html",
         {
             "q": q,
-            "own_jobs": own_jobs,
-            "shared_jobs": shared_jobs,
+            "picker_jobs": picker_jobs,
+            "job_page": job_page,
             "selected_job": selected_job,
             "files_page": files_page,
             "is_shared": is_shared,
@@ -844,16 +840,11 @@ def job_delete(request, pk):
     job, err = _require_writable_job(request, pk)
     if err:
         return err
-    if job.locked:
-        return _bad(request, "This job is locked, please unlock first.")
-    n_archive = services.job_has_archives(job)
-    if n_archive > 0:
-        return _bad(request, "Job is under protection ({} dependent archives).".format(n_archive))
     job_id = job.id
-    services.audit_operation(job, "Deleted a job")
-    job.delete()
-    # In-memory job still holds run_dir/user_id/result for filesystem cleanup.
-    services.maybe_delete_job_files(job)
+    try:
+        services.delete_job(job)
+    except services.JobActionError as exc:
+        return _bad(request, str(exc))
     if is_htmx(request):
         ctx = _job_list_context(request)
         response = render(request, "ui3/jobs/_results.html", ctx)
@@ -1094,6 +1085,7 @@ def job_bulk(request):
 
     done = 0
     skipped_locked = 0
+    skipped_live = 0
     skipped_other = 0
     for pk in ids:
         job = services.get_writable_job(request.user, pk)
@@ -1115,16 +1107,27 @@ def job_bulk(request):
                 job.rerun_job(insitu=1)
                 done += 1
             elif action == "delete":
-                if services.job_has_archives(job) > 0:
-                    skipped_other += 1
-                    continue
-                services.audit_operation(job, "Deleted a job")
-                job.delete()
-                services.maybe_delete_job_files(job)
-                done += 1
+                try:
+                    if services.delete_job(job):
+                        done += 1
+                except services.JobActionError as exc:
+                    if exc.code == "locked":
+                        skipped_locked += 1
+                    elif exc.code == "live":
+                        skipped_live += 1
+                    else:
+                        skipped_other += 1
             elif action == "purge":
                 if services.job_has_archives(job) > 0:
                     skipped_other += 1
+                    continue
+                try:
+                    services.ensure_job_not_live(job, action="purge")
+                except services.JobActionError as exc:
+                    if exc.code == "live":
+                        skipped_live += 1
+                    else:
+                        skipped_other += 1
                     continue
                 delete_job_file_tree(job)
                 services.audit_operation(job, "Purged job result files")
@@ -1135,6 +1138,8 @@ def job_bulk(request):
     parts = ["Bulk {}: {} job(s).".format(action, done)]
     if skipped_locked:
         parts.append("Skipped {} locked.".format(skipped_locked))
+    if skipped_live:
+        parts.append("Skipped {} still active.".format(skipped_live))
     if skipped_other:
         parts.append("Skipped {} other.".format(skipped_other))
     message = " ".join(parts)
@@ -1280,6 +1285,19 @@ def job_files(request, pk):
     else:
         template = "ui3/jobs/_files_modal.html"
     return render(request, template, ctx)
+
+
+@ui3_login_required
+@require_http_methods(["GET", "HEAD"])
+def job_file_bytes(request, pk):
+    """Raw bytes with Range support so igv.js can read indexed tracks."""
+    job, err = _require_readable_job(request, pk)
+    if err:
+        return err
+    trace = request.GET.get("trace")
+    if not trace:
+        return _bad(request, "trace is required")
+    return byte_range_response(request, job, trace)
 
 
 @ui3_login_required
@@ -1446,6 +1464,10 @@ def job_purge(request, pk):
         return err
     if job.locked:
         return _bad(request, "This job is locked, please unlock first.")
+    try:
+        services.ensure_job_not_live(job, action="purge")
+    except services.JobActionError as exc:
+        return _bad(request, str(exc))
     n_archive = services.job_has_archives(job)
     if n_archive > 0:
         return _bad(request, "Job is under protection ({} dependent archives).".format(n_archive))
@@ -1468,6 +1490,33 @@ def job_array_children(request, pk):
     return render_htmx(request, "ui3/jobs/list.html", "ui3/jobs/_results.html", ctx)
 
 
+def _archive_queued_response(request, job, archive):
+    """Tell the caller the tar was queued. Do not build it in this request."""
+    message = "Archive #{} is queued. Download it from Archives when it is ready.".format(archive.id)
+    services.audit_operation(job, "Queued archive", comment=str(archive.id))
+    if is_htmx(request):
+        target = (request.headers.get("HX-Target") or "").strip().lstrip("#")
+        scope = (request.POST.get("scope") or "").strip()
+        if target == "modal-root" or scope == "job":
+            response = render(
+                request,
+                "ui3/jobs/_archive_ready.html",
+                {"job": job, "archive": archive},
+            )
+            return with_toast(response, message)
+        close = '<div id="modal-root" hx-swap-oob="innerHTML"></div>'
+        if target == "toast-root":
+            response = HttpResponse(toast_html(message))
+            response.content = response.content + close.encode("utf-8")
+            return response
+        ctx = _job_list_context(request)
+        response = render(request, "ui3/jobs/_results.html", ctx)
+        response.content = response.content + close.encode("utf-8")
+        return with_toast(response, message)
+    messages.success(request, message)
+    return redirect("ui3:archives")
+
+
 @ui3_login_required
 @require_http_methods(["GET", "POST"])
 def job_archive(request, pk):
@@ -1484,17 +1533,26 @@ def job_archive(request, pk):
         return _bad(request, "Shared-with list is too long (max 500 characters).")
     if not services.valid_share_list(shared_with):
         return _bad(request, "Shared-with must be a comma-separated list of email addresses.")
+    scope = (request.POST.get("scope") or "").strip()
+    if scope not in ("", "job"):
+        return _bad(request, "Unknown archive scope.")
     traces = request.POST.getlist("traces") or request.POST.getlist("traces[]")
     raw_files = (request.POST.get("raw_files") or request.POST.get("input_files") or "").strip()
-    if traces:
+    whole_job = scope == "job"
+    paths = []
+    if whole_job:
+        paths = []
+    elif traces:
         paths, tokens = traces_to_archive_paths(job, traces)
         raw_files = ";".join(tokens)
         if not paths:
             return _bad(request, "No selected files could be resolved.")
-    else:
+    elif raw_files:
         job, paths, error = history_tokens_to_archive_paths(request.user, raw_files, expected_job=job)
         if error:
             return _bad(request, error)
+    else:
+        return _bad(request, "Select files to archive, or archive the whole job.")
     archive, error = services.create_file_archive(
         request.user,
         job,
@@ -1502,20 +1560,9 @@ def job_archive(request, pk):
         raw_files=raw_files,
         description=description,
         shared_with=shared_with,
+        whole_job=whole_job,
     )
     if error:
         return _bad(request, error)
-    message = "Archive #{} queued.".format(archive.id)
-    if is_htmx(request):
-        close = '<div id="modal-root" hx-swap-oob="innerHTML"></div>'
-        target = (request.headers.get("HX-Target") or "").strip().lstrip("#")
-        if target == "toast-root":
-            response = HttpResponse(toast_html(message))
-            response.content = response.content + close.encode("utf-8")
-            return response
-        ctx = _job_list_context(request)
-        response = render(request, "ui3/jobs/_results.html", ctx)
-        response.content = response.content + close.encode("utf-8")
-        return with_toast(response, message)
-    messages.success(request, message)
-    return redirect("ui3:archives")
+    kick_archive_builder()
+    return _archive_queued_response(request, job, archive)

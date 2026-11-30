@@ -265,6 +265,147 @@ class JobTests(Ui3TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertFalse(Job.objects.filter(pk=job.id).exists())
 
+    def test_model_refuses_live_job_delete_from_any_caller(self):
+        from django.db import transaction
+
+        from QueueDB.models import LiveJobError, blocking_live_jobs
+
+        running = self.make_job(status=JobStatus.RUNNING)
+        with self.assertRaises(LiveJobError):
+            running.delete()
+        self.assertTrue(Job.objects.filter(pk=running.id).exists())
+
+        with self.assertRaises(LiveJobError):
+            with transaction.atomic():
+                Job.objects.filter(pk=running.id).delete()
+        self.assertTrue(Job.objects.filter(pk=running.id).exists())
+
+        parent = self.make_job(status=JobStatus.FINISHED, is_executable=0, job_name="model-parent")
+        child = self.make_job(
+            parent_job=parent,
+            status=JobStatus.RESOURCELOCK,
+            job_name="model-child",
+        )
+        with self.assertRaises(LiveJobError):
+            with transaction.atomic():
+                parent.delete()
+        self.assertTrue(Job.objects.filter(pk=parent.id).exists())
+        self.assertTrue(Job.objects.filter(pk=child.id).exists())
+        self.assertEqual({job.id for job in blocking_live_jobs([parent])}, {child.id})
+        self.assertEqual(
+            {job.id for job in blocking_live_jobs([parent.protocol])},
+            {running.id, child.id},
+        )
+
+        idle = self.make_job(status=JobStatus.INTERRUPTED)
+        idle.delete()
+        self.assertFalse(Job.objects.filter(pk=idle.id).exists())
+
+    def test_running_and_resource_locked_jobs_cannot_be_deleted(self):
+        from unittest.mock import patch
+
+        self.login()
+        running = self.make_job(job_name="live-delete", status=JobStatus.RUNNING)
+        with patch("ui.files.delete_job_file_tree") as mocked:
+            response = self.client.post(reverse("ui3:job_delete", args=[running.id]))
+            mocked.assert_not_called()
+        self.assertEqual(response.status_code, 400)
+        self.assertContains(response, "still running", status_code=400)
+        self.assertTrue(Job.objects.filter(pk=running.id).exists())
+        htmx = self.client.post(
+            reverse("ui3:job_delete", args=[running.id]),
+            HTTP_HX_REQUEST="true",
+        )
+        self.assertEqual(htmx.status_code, 400)
+        self.assertContains(htmx, "still running", status_code=400)
+        self.assertEqual(htmx["HX-Retarget"], "#toast-root")
+
+        waiting_resources = self.make_job(status=JobStatus.RESOURCELOCK)
+        blocked = self.client.post(reverse("ui3:job_delete", args=[waiting_resources.id]))
+        self.assertEqual(blocked.status_code, 400)
+        self.assertContains(blocked, "waiting for resources", status_code=400)
+        self.assertTrue(Job.objects.filter(pk=waiting_resources.id).exists())
+
+        interrupted = self.make_job(status=JobStatus.INTERRUPTED)
+        gone = self.client.post(reverse("ui3:job_delete", args=[interrupted.id]))
+        self.assertEqual(gone.status_code, 302)
+        self.assertFalse(Job.objects.filter(pk=interrupted.id).exists())
+
+    def test_cannot_delete_array_parent_while_a_child_is_live(self):
+        parent = self.make_job(
+            job_name="arr-parent",
+            is_executable=0,
+            status=JobStatus.FINISHED,
+        )
+        child = self.make_job(
+            job_name="arr-child",
+            parent_job=parent,
+            status=JobStatus.RUNNING,
+        )
+        self.login()
+        response = self.client.post(reverse("ui3:job_delete", args=[parent.id]))
+        self.assertEqual(response.status_code, 400)
+        self.assertContains(response, "array task #{}".format(child.id), status_code=400)
+        self.assertTrue(Job.objects.filter(pk=parent.id).exists())
+        self.assertTrue(Job.objects.filter(pk=child.id).exists())
+
+    def test_live_job_cards_disable_delete_and_purge(self):
+        self.make_job(job_name="live-delete", status=JobStatus.RUNNING)
+        parent = self.make_job(
+            job_name="parent-live-child",
+            is_executable=0,
+            status=JobStatus.FINISHED,
+        )
+        self.make_job(
+            job_name="hidden-child",
+            parent_job=parent,
+            status=JobStatus.RUNNING,
+            visibility=0,
+        )
+        self.make_job(job_name="done-delete", status=JobStatus.FINISHED)
+        self.login()
+        running = self.client.get(reverse("ui3:jobs"), {"q": "live-delete"})
+        self.assertContains(running, "Stop the job before deleting it. It is still running.")
+        self.assertContains(running, "Stop the job before purging its result files. It is still running.")
+        self.assertNotContains(running, 'title="Delete"')
+        array = self.client.get(reverse("ui3:jobs"), {"q": "parent-live-child"})
+        self.assertContains(array, "Stop running array tasks before deleting this job.")
+        finished = self.client.get(reverse("ui3:jobs"), {"q": "done-delete"})
+        self.assertContains(finished, 'title="Delete"')
+
+    def test_bulk_delete_skips_live_jobs(self):
+        live = self.make_job(status=JobStatus.RUNNING, job_name="bulk-live")
+        done = self.make_job(status=JobStatus.FINISHED, job_name="bulk-done")
+        self.login()
+        response = self.client.post(
+            reverse("ui3:job_bulk"),
+            {"action": "delete", "ids": "{},{}".format(live.id, done.id)},
+            HTTP_HX_REQUEST="true",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Skipped 1 still active")
+        self.assertTrue(Job.objects.filter(pk=live.id).exists())
+        self.assertFalse(Job.objects.filter(pk=done.id).exists())
+
+    def test_purge_blocked_while_running(self):
+        import os
+        import shutil
+        import tempfile
+
+        tmp = tempfile.mkdtemp()
+        try:
+            job = self.make_job(status=JobStatus.RUNNING, result="out", run_dir=tmp)
+            folder = os.path.join(tmp, str(self.user.id), "out")
+            os.makedirs(folder)
+            self.login()
+            response = self.client.post(reverse("ui3:job_purge", args=[job.id]))
+            self.assertEqual(response.status_code, 400)
+            self.assertContains(response, "still running", status_code=400)
+            self.assertTrue(os.path.isdir(folder))
+            self.assertTrue(Job.objects.filter(pk=job.id).exists())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_cannot_rerun_other_users_job(self):
         job = self.make_job(user=self.other, protocol=self.other_protocol)
         self.login()
@@ -375,6 +516,9 @@ class JobTests(Ui3TestCase):
         self.assertContains(response, 'id="bq-nav"')
         self.assertContains(response, "bq-nav-toggle")
         self.assertContains(response, 'aria-controls="bq-nav"')
+        self.assertContains(response, "<i class=\"fas fa-ellipsis\"></i> More")
+        self.assertContains(response, reverse("ui3:dag"))
+        self.assertContains(response, reverse("ui3:igv"))
         self.assertContains(response, "page-head")
         self.assertContains(response, "shouldPortCombo")
         self.assertContains(response, 'combo.closest(".ui-modal")')
@@ -495,7 +639,7 @@ class JobTests(Ui3TestCase):
         filtered = self.client.get(reverse("ui3:job_files", args=[job.id]), {"q": "nope", "partial": "1"})
         self.assertContains(filtered, "No files found")
         self.assertContains(filtered, 'id="job-files-results-{}'.format(job.id))
-        from ui.files import encode_trace, list_job_files
+        from ui.files import list_job_files
         files = list_job_files(job)
         self.assertEqual(len(files), 2)
         by_name = {f["name"]: f for f in files}
@@ -827,11 +971,17 @@ class JobTests(Ui3TestCase):
             r'hx-get="%s"\s+hx-vals=\'\{"page": "2"\}\'' % reverse("ui3:jobs"),
         )
         self.assertContains(multi, "htmx:configRequest")
+        # Repeated fields (combo_q) arrive as an htmx FormData proxy.
+        # Its array methods drop their return value, so .filter() left
+        # `kept` undefined and threw on purge / refresh.
+        self.assertNotIn("value.filter(", multi.content.decode())
+        self.assertIn("FormData proxy", multi.content.decode())
 
     def test_list_params_compacts_duplicate_empty_query(self):
-        from ui.http import compact_querydict, list_params
         from django.http import QueryDict
         from django.test import RequestFactory
+
+        from ui.http import compact_querydict, list_params
 
         bloated = QueryDict("q=&q=&q=&protocol=&protocol=&page=2")
         cleaned = compact_querydict(bloated)
@@ -847,9 +997,9 @@ class JobTests(Ui3TestCase):
     def test_logs_no_typeerror(self):
         job = self.make_job()
         self.login()
-        from unittest.mock import MagicMock, patch
         import sys
         import types
+        from unittest.mock import MagicMock, patch
 
         fake_bases = types.ModuleType("worker.bases")
         fake_bases.get_config = MagicMock(return_value="/tmp/ui3-logs")
@@ -1002,6 +1152,7 @@ class JobTests(Ui3TestCase):
     def test_legacy_mark_finished_url(self):
         import os
         import tempfile
+
         from QueueDB.models import Audition
 
         tmp = tempfile.mkdtemp()
@@ -1326,6 +1477,43 @@ class JobTests(Ui3TestCase):
             "SAME=;SAME||6=;DIFFERENT||6=;DIFFERENT||8=;",
         )
 
+    def test_parameter_scaffold_ignores_bundle_file_tokens(self):
+        from QueueDB.models import Step
+        from ui.services import parameter_scaffold
+
+        Step.objects.create(
+            parent=self.protocol,
+            software="__SHELL__",
+            parameter="python {{Script:abc.py}} {{Asset:regions.csv}} {{script:other.py}} {{UMI_LEN||6}}",
+            step_order=1,
+            hash="bundle-scaffold",
+            user=self.user,
+        )
+        self.assertEqual(parameter_scaffold(self.protocol, self.user), "UMI_LEN=6;")
+        self.assertEqual(parameter_scaffold(self.protocol, self.user, legacy=True), "UMI_LEN||6=;")
+
+    def test_parameter_scaffold_keeps_reference_defaults(self):
+        from QueueDB.models import Reference, Step
+        from ui.services import parameter_scaffold
+
+        Reference.objects.create(name="HG38_PRIMARY_FA", path="/refs/hg38.fa", user=self.user)
+        Step.objects.create(
+            parent=self.protocol,
+            software="bwa",
+            parameter="mem {{GenomeFasta||{{HG38_PRIMARY_FA}}}} {{HG38_PRIMARY_FA}} {{ThreadN}}",
+            step_order=1,
+            hash="ref-default",
+            user=self.user,
+        )
+        self.assertEqual(
+            parameter_scaffold(self.protocol, self.user),
+            "GenomeFasta={{HG38_PRIMARY_FA}};",
+        )
+        self.assertEqual(
+            parameter_scaffold(self.protocol, self.user, legacy=True),
+            "GenomeFasta||{{HG38_PRIMARY_FA}}=;",
+        )
+
     def test_parameter_scaffold_reads_cluster_assignments(self):
         from QueueDB.models import Step
         from ui.services import parameter_scaffold
@@ -1379,6 +1567,7 @@ class JobTests(Ui3TestCase):
         self.assertContains(response, 'id="picker-insert"')
         self.assertNotContains(response, 'id="picker-insert" disabled')
         self.assertNotContains(response, "Type a job name or id to search")
+        self.assertNotContains(response, 'aria-label="Job pages"')
 
     def test_job_results_picker_filters_by_name(self):
         self.make_job(job_name="alpha-run")
@@ -1391,6 +1580,62 @@ class JobTests(Ui3TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "alpha-run")
         self.assertNotContains(response, "beta-run")
+
+    def test_job_results_picker_paginates_past_the_first_page(self):
+        oldest = self.make_job(job_name="oldest-picker")
+        for i in range(20):
+            self.make_job(job_name="newer-picker-{:02d}".format(i))
+        self.login()
+        first = self.client.get(reverse("ui3:job_results_picker"), {"target": "id_input_file"})
+        self.assertEqual(first.status_code, 200)
+        self.assertContains(first, "newer-picker-19")
+        self.assertNotContains(first, "oldest-picker")
+        self.assertContains(first, 'aria-label="Job pages"')
+        self.assertContains(first, "1 / 2")
+        self.assertContains(first, '"page": "2"')
+        second = self.client.get(
+            reverse("ui3:job_results_picker"),
+            {"page": "2", "target": "id_input_file"},
+        )
+        self.assertContains(second, "oldest-picker")
+        self.assertContains(second, "#{}".format(oldest.id))
+        self.assertNotContains(second, "newer-picker-19")
+        self.assertContains(second, "2 / 2")
+        self.assertContains(second, '"page": "2"')
+        kept = self.client.get(
+            reverse("ui3:job_results_picker"),
+            {"page": "2", "job": oldest.id, "target": "id_input_file"},
+        )
+        self.assertContains(kept, "oldest-picker")
+        self.assertContains(kept, "2 / 2")
+        self.assertContains(kept, '"page": "1"')
+        clamped = self.client.get(
+            reverse("ui3:job_results_picker"),
+            {"page": "nope", "target": "id_input_file"},
+        )
+        self.assertEqual(clamped.status_code, 200)
+        self.assertContains(clamped, "newer-picker-19")
+        self.assertNotContains(clamped, "oldest-picker")
+
+    def test_job_results_picker_pages_shared_jobs_after_own_jobs(self):
+        from QueueDB.models import CrossAccess
+
+        CrossAccess.objects.create(user=self.other, grantee=self.user, allow_read=1, allow_write=0)
+        for i in range(20):
+            self.make_job(job_name="own-picker-{:02d}".format(i))
+        shared = self.make_job(user=self.other, protocol=self.other_protocol, job_name="shared-picker")
+        self.login()
+        first = self.client.get(reverse("ui3:job_results_picker"), {"target": "id_input_file"})
+        self.assertContains(first, "own-picker-19")
+        self.assertNotContains(first, "shared-picker")
+        second = self.client.get(
+            reverse("ui3:job_results_picker"),
+            {"page": "2", "target": "id_input_file"},
+        )
+        self.assertContains(second, "shared-picker")
+        self.assertContains(second, "#{}".format(shared.id))
+        self.assertContains(second, "(shared)")
+        self.assertNotContains(second, "own-picker-")
 
     def test_batch_create_from_tsv(self):
         self.login()
@@ -1420,6 +1665,81 @@ class JobTests(Ui3TestCase):
         children = Job.objects.filter(parent_job=parent)
         self.assertEqual(children.count(), 2)
         self.assertContains(response, "Array parent #{}".format(parent.id))
+        self.assertEqual(
+            sorted(child.result for child in children),
+            ["{}/0".format(parent.result), "{}/1".format(parent.result)],
+        )
+
+    def test_array_children_inherit_gpu_unless_a_line_overrides_it(self):
+        self.login()
+        response = self.client.post(
+            reverse("ui3:job_create_array"),
+            {
+                "job_name": "gpu-array",
+                "protocol": self.protocol.id,
+                "job_list": "a.fq\tx=1\nb.fq\ty=2\t0\n",
+                "is_gpu_job": "1",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "GPU for each child")
+        parent = Job.objects.get(job_name="gpu-array")
+        children = list(Job.objects.filter(parent_job=parent).order_by("id"))
+        self.assertEqual([child.is_gpu_job for child in children], [1, 0])
+
+    def test_array_resume_requeues_failed_children_only(self):
+        parent = self.make_job(job_name="arr-resume", is_executable=0, status=JobStatus.INTERRUPTED)
+        failed = self.make_job(
+            job_name="arr-failed",
+            parent_job=parent,
+            status=JobStatus.WRONG,
+            resume=2,
+            array_setting="0",
+            ter=1,
+        )
+        done = self.make_job(
+            job_name="arr-done",
+            parent_job=parent,
+            status=JobStatus.FINISHED,
+            resume=1,
+            array_setting="1",
+        )
+        self.login()
+        response = self.client.post(reverse("ui3:job_resume", args=[parent.id]), {"from_failed": "1"})
+        self.assertEqual(response.status_code, 302)
+        failed.refresh_from_db()
+        done.refresh_from_db()
+        parent.refresh_from_db()
+        self.assertEqual(failed.status, JobStatus.WAITING)
+        self.assertEqual(failed.resume, 2)
+        self.assertEqual(failed.ter, 0)
+        self.assertEqual(done.status, JobStatus.FINISHED)
+        self.assertEqual(parent.status, JobStatus.WAITING)
+
+        chosen = self.client.post(reverse("ui3:job_resume", args=[parent.id]), {"rollback_to": "0"})
+        self.assertEqual(chosen.status_code, 302)
+        failed.refresh_from_db()
+        done.refresh_from_db()
+        self.assertEqual(failed.status, JobStatus.WAITING)
+        self.assertEqual(failed.resume, 0)
+        self.assertEqual(done.status, JobStatus.WAITING)
+        self.assertEqual(done.resume, 0)
+
+    def test_array_parent_mark_finished_waits_for_children(self):
+        parent = self.make_job(job_name="arr-done-parent", is_executable=0, status=JobStatus.WAITING)
+        child = self.make_job(job_name="arr-open", parent_job=parent, status=JobStatus.RUNNING, array_setting="0")
+        self.login()
+        blocked = self.client.post(reverse("ui3:job_mark_finished", args=[parent.id]))
+        self.assertEqual(blocked.status_code, 400)
+        self.assertContains(blocked, "still open", status_code=400)
+        parent.refresh_from_db()
+        self.assertEqual(parent.status, JobStatus.WAITING)
+        child.status = JobStatus.FINISHED
+        child.save(update_fields=["status"])
+        ready = self.client.post(reverse("ui3:job_mark_finished", args=[parent.id]))
+        self.assertEqual(ready.status_code, 302)
+        parent.refresh_from_db()
+        self.assertEqual(parent.status, JobStatus.FINISHED)
 
     def test_card_inline_workspace_runner_array(self):
         from QueueDB.models import Slave

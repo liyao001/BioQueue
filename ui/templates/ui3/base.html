@@ -62,15 +62,22 @@
           <i class="fas fa-server"></i> Runners
         </a>
         {% endif %}
-        <a href="{% url 'ui3:dag' %}" class="{% if request.resolver_match.url_name|slice:':3' == 'dag' %}is-active{% endif %}">
-          <i class="fas fa-diagram-project"></i> DAG
-        </a>
+        <details>
+          <summary class="{% if request.resolver_match.url_name|slice:':3' == 'dag' or request.resolver_match.url_name|slice:':3' == 'igv' %}is-active{% endif %}">
+            <i class="fas fa-ellipsis"></i> More <i class="fas fa-caret-down text-xs opacity-80"></i>
+          </summary>
+          <ul>
+            <li><a href="{% url 'ui3:dag' %}"><i class="fas fa-diagram-project"></i> DAG</a></li>
+            <li><a href="{% url 'ui3:igv' %}"><i class="fas fa-dna"></i> IGV</a></li>
+          </ul>
+        </details>
         {% plugin_nav %}
       </nav>
       <details class="bq-user">
         <summary><i class="fas fa-user"></i> <span class="bq-user-name">{{ user.username }}</span></summary>
         <ul>
           <li><a href="{% url 'ui3:account' %}">Account</a></li>
+          <li><a href="{% url 'ui3:cross_access' %}">Cross access</a></li>
           <li><a href="{% url 'ui3:notifications' %}">Notifications</a></li>
           <li><a href="{% url 'ui3:archives' %}">Archives</a></li>
           {% if user.is_staff %}
@@ -265,10 +272,39 @@
           var msg = selected.length === 1 ? "Delete this file?" : ("Delete " + selected.length + " selected files?");
           btn.setAttribute("hx-confirm", msg);
         }
+        var igvBtn = root.querySelector(".job-files-igv-selected");
+        if (igvBtn) {
+          var viewable = 0;
+          selected.forEach(function (box) {
+            if (box.getAttribute("data-igv-role")) viewable += 1;
+          });
+          igvBtn.disabled = viewable === 0;
+        }
         if (all && !all.disabled) {
           all.checked = boxes.length > 0 && selected.length === boxes.length;
           all.indeterminate = selected.length > 0 && selected.length < boxes.length;
         }
+      },
+      openSelectedInIgv: function (btn) {
+        var root = window.ui3.fileSelectRoot(btn);
+        if (!root) return;
+        var jobId = btn.getAttribute("data-job");
+        var params = new URLSearchParams();
+        var tracks = 0;
+        var reference = "";
+        root.querySelectorAll(".job-file-select:checked").forEach(function (box) {
+          var role = box.getAttribute("data-igv-role") || "";
+          if (role === "reference" && !reference) reference = box.value;
+          else if (role === "track") {
+            tracks += 1;
+            if (tracks <= 40) params.append("add", jobId + ":" + box.value);
+          }
+        });
+        if (reference) params.set("reference", jobId + ":" + reference);
+        if (tracks > 40) window.alert("IGV will open the first 40 selected tracks.");
+        var query = params.toString();
+        if (!query) return;
+        window.location = btn.getAttribute("data-igv-url") + "?" + query;
       },
       updateBulkBar: function () {
         var selected = document.querySelectorAll(".job-select:checked");
@@ -1012,16 +1048,18 @@
         while (box.querySelector("[name='tp:" + path + ":" + index + ":k']")) index += 1;
         var row = document.createElement("div");
         row.className = "tpl-pair";
+        var keyLabel = box.getAttribute("data-key-placeholder") || "Name";
+        var valueLabel = box.getAttribute("data-value-placeholder") || "Value";
         var nameInput = document.createElement("input");
         nameInput.className = "ui-input";
         nameInput.name = "tp:" + path + ":" + index + ":k";
-        nameInput.setAttribute("aria-label", "Name");
-        nameInput.placeholder = "Name";
+        nameInput.setAttribute("aria-label", keyLabel);
+        nameInput.placeholder = keyLabel;
         var valueInput = document.createElement("input");
         valueInput.className = "ui-input";
         valueInput.name = "tp:" + path + ":" + index + ":v";
-        valueInput.setAttribute("aria-label", "Value");
-        valueInput.placeholder = "Value";
+        valueInput.setAttribute("aria-label", valueLabel);
+        valueInput.placeholder = valueLabel;
         valueInput.setAttribute("data-ui3-complete", "");
         var remove = document.createElement("button");
         remove.type = "button";
@@ -1273,7 +1311,14 @@
           return;
         }
         if (Array.isArray(value)) {
-          var kept = value.filter(function (v) { return v !== "" && v !== null && v !== undefined; });
+          // htmx 2 wraps repeated fields in a FormData proxy. Calling
+          // .filter() on that proxy discards the return value, so kept
+          // was undefined and kept.length threw when purging or refreshing.
+          var kept = [];
+          for (var i = 0; i < value.length; i++) {
+            var item = value[i];
+            if (item !== "" && item !== null && item !== undefined) kept.push(item);
+          }
           if (!kept.length) delete params[key];
           else params[key] = kept.length === 1 ? kept[0] : kept;
         }
@@ -1560,6 +1605,29 @@
       if (window.innerWidth >= 768) window.ui3.closeNav();
       var open = document.querySelector(".ui-combo.is-open");
       if (open) window.ui3.placeComboPanel(open);
+    });
+    // Header menus (More, the account menu, plugin menus) are <details>.
+    // A click elsewhere or Escape closes them, and opening one closes the rest.
+    function closeHeaderMenus(except) {
+      document.querySelectorAll(".bq-header details[open]").forEach(function (menu) {
+        if (menu !== except) menu.removeAttribute("open");
+      });
+    }
+    document.addEventListener("click", function (evt) {
+      var inside = evt.target && evt.target.closest ? evt.target.closest(".bq-header details") : null;
+      closeHeaderMenus(inside);
+    });
+    document.addEventListener("toggle", function (evt) {
+      var menu = evt.target;
+      if (menu && menu.open && menu.matches && menu.matches(".bq-header details")) closeHeaderMenus(menu);
+    }, true);
+    document.addEventListener("keydown", function (evt) {
+      if (evt.key !== "Escape") return;
+      var open = document.querySelector(".bq-header details[open]");
+      if (!open) return;
+      closeHeaderMenus(null);
+      var summary = open.querySelector("summary");
+      if (summary) summary.focus();
     });
   </script>
   {% block extra_js %}{% endblock %}

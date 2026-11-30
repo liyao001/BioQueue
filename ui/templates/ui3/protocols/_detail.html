@@ -1,7 +1,7 @@
 {% load ui3_tags %}
 {% if not selected %}
   <div class="card bg-base-100 shadow-sm p-8 text-center opacity-70">
-    <p class="text-sm">Select a protocol to edit its steps.</p>
+    <p class="text-sm">Select a protocol.</p>
   </div>
 {% else %}
 <div class="card bg-base-100 shadow-sm p-5 space-y-5">
@@ -20,10 +20,19 @@
       <a class="ui-btn" href="{% url 'ui3:protocol_export' selected.id %}">
         <i class="fa-solid fa-file-export"></i> Export JSON
       </a>
+      <a class="ui-btn" href="{% url 'ui3:protocol_bundle_export' selected.id %}">
+        <i class="fa-solid fa-box-archive"></i> Export bundle
+      </a>
       <button type="button" class="ui-btn"
               onclick="document.getElementById('clone-form').classList.toggle('hidden')">
         <i class="fa-regular fa-copy"></i> Clone
       </button>
+      {% if not template_active %}
+      <button type="button" class="ui-btn"
+              onclick="document.getElementById('convert-form').classList.toggle('hidden')">
+        <i class="fa-solid fa-layer-group"></i> Make template
+      </button>
+      {% endif %}
       {% if can_edit_selected %}
       <button type="button" class="ui-btn"
               onclick="document.getElementById('share-form').classList.toggle('hidden')">
@@ -34,7 +43,7 @@
       <form method="post" action="{% url 'ui3:protocol_delete' selected.id %}"
             hx-post="{% url 'ui3:protocol_delete' selected.id %}"
             hx-target="#protocol-workspace" hx-swap="outerHTML"
-            hx-confirm="Delete protocol '{{ selected.name }}' and all of its steps?">
+            hx-confirm="Delete protocol '{{ selected.name }}'{% if not template_active %} and all of its steps{% endif %}?">
         {% csrf_token %}
         <button class="ui-btn icon-btn-danger" type="submit"><i class="fa-regular fa-trash-can"></i> Delete</button>
       </form>
@@ -62,6 +71,32 @@
     <button class="ui-btn ui-btn-primary" type="submit">Clone protocol</button>
   </form>
 
+  {% if not template_active %}
+  <form id="convert-form" class="hidden border border-base-300 rounded-md p-3 space-y-3 bg-base-200/40"
+        method="post" action="{% url 'ui3:protocol_convert_template' selected.id %}"
+        hx-post="{% url 'ui3:protocol_convert_template' selected.id %}"
+        hx-target="#protocol-workspace" hx-swap="outerHTML">
+    {% csrf_token %}
+    <p class="text-sm">Creates a new template protocol from these steps. This protocol and its jobs are not changed.</p>
+    <label class="form-control">
+      <div class="label"><span class="label-text">Template name</span></div>
+      <input class="ui-input w-full" name="name" value="{{ selected.name }} (template)" required>
+    </label>
+    <fieldset class="space-y-1">
+      <legend class="text-sm font-medium">The commands</legend>
+      <label class="label cursor-pointer justify-start gap-2 px-0 items-start">
+        <input type="radio" class="radio radio-sm mt-0.5" name="mode" value="per_sample" checked>
+        <span class="label-text">{% verbatim %}Run for each sample. {{InputFile:1}} becomes {{sample.r1}}, and {{JobName}} becomes {{sample.prefix}} so each sample writes its own files.{% endverbatim %}</span>
+      </label>
+      <label class="label cursor-pointer justify-start gap-2 px-0 items-start">
+        <input type="radio" class="radio radio-sm mt-0.5" name="mode" value="once">
+        <span class="label-text">Run once, unchanged. Add For each sample afterwards.</span>
+      </label>
+    </fieldset>
+    <button class="ui-btn ui-btn-primary" type="submit">Create template</button>
+  </form>
+  {% endif %}
+
   {% if can_edit_selected %}
   <form id="share-form" class="hidden border border-base-300 rounded-md p-3 space-y-3 bg-base-200/40"
         method="post" action="{% url 'ui3:protocol_share' selected.id %}"
@@ -73,7 +108,7 @@
       <input class="ui-input w-full" name="peer" maxlength="150" required
              placeholder="Enter a username" autocomplete="off">
     </label>
-    <p class="text-sm opacity-70">Copies this protocol and its steps onto that account, including references and environments that account does not already have. One account at a time.</p>
+    <p class="text-sm opacity-70">Copies this protocol{% if not template_active %}, its steps,{% endif %} and its scripts and assets onto that account, including references and environments that account does not already have. One account at a time.</p>
     <button class="ui-btn ui-btn-primary" type="submit">Share with a peer</button>
   </form>
   {% endif %}
@@ -118,7 +153,10 @@
   <p class="text-sm opacity-70">This is a public protocol. Clone it to make your own editable copy.</p>
   {% endif %}
 
-  {% if template_active and not editor %}
+  {% include "ui3/protocols/_bundle.html" %}
+
+  {% if template_active %}
+  {% if not editor or not can_edit_selected %}
   <details class="tpl-entry">
     <summary>
       <span class="tpl-entry-title">Template</span>
@@ -141,9 +179,10 @@
   <details class="tpl-entry">
     <summary>
       <span class="tpl-entry-title">Expanded preview</span>
-      <span class="tpl-entry-meta">{{ template_preview|length }} step{{ template_preview|length|pluralize }} for two samples</span>
+      <span class="tpl-entry-meta">{{ template_preview|length }} command{{ template_preview|length|pluralize }} for two samples</span>
     </summary>
     <div class="tpl-entry-body">
+    {% include "ui3/protocols/_preview_inputs.html" with files=template_preview_files job_name=template_preview_job_name metadata=template_preview_metadata %}
     <div class="overflow-x-auto border border-base-300 rounded-md">
       <table class="table table-sm w-full step-table">
         <thead>
@@ -168,6 +207,7 @@
     </div>
     </div>
   </details>
+  {% endif %}
   {% endif %}
   {% else %}
   <div>

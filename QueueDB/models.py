@@ -59,6 +59,22 @@ _JS_WAITING = JobStatus.WAITING.value
 _JS_RUNNING = JobStatus.RUNNING.value
 _JS_INTERRUPTED = JobStatus.INTERRUPTED.value
 JOB_STATUS = JobStatus.choices
+# The worker still owns a job in these states. Deleting the row leaves the
+# process or cluster submission with nothing that can stop it.
+LIVE_JOB_STATUSES = (JobStatus.RUNNING, JobStatus.RESOURCELOCK)
+
+
+class LiveJobError(Exception):
+    """Deleting this job would orphan a process the worker is still running."""
+
+    def __init__(self, job_id, status):
+        self.job_id = job_id
+        self.status = status
+        if status == JobStatus.RESOURCELOCK:
+            detail = "It is waiting for resources."
+        else:
+            detail = "It is still running."
+        super().__init__("Stop job #{} before deleting it. {}".format(job_id, detail))
 
 
 class _OwnerModel(models.Model):
@@ -220,14 +236,13 @@ class VirtualEnvironment(_OwnerModel):
     value = models.TextField()
     activation_command = models.TextField(null=True, blank=True)
     recipe = models.TextField(blank=True, default="")
-    recipe = models.TextField(blank=True, default="")
 
     class Meta:
         try:
             constraints = [
                 models.UniqueConstraint(fields=["name", "user"], name="unique_name")
             ]
-        except:
+        except Exception:
             unique_together = ("name", "user")
 
     def __str__(self):
@@ -386,7 +401,30 @@ class Job(_OwnerModel):
     def __str__(self):
         return str(self.id) + "-" + self.job_name
 
-    def terminate_job(self):
+    def delete(self, using=None, keep_parents=False):
+        self._refuse_live_delete()
+        return super().delete(using=using, keep_parents=keep_parents)
+
+    def _refuse_live_delete(self):
+        # Re-read. The in-memory status can be stale, and QuerySet.delete()
+        # never calls Job.delete(); the pre_delete signal uses this too.
+        status = Job.objects.filter(pk=self.pk).values_list("status", flat=True).first()
+        if status in LIVE_JOB_STATUSES:
+            raise LiveJobError(self.pk, status)
+
+    def _sync_array_parent(self):
+        try:
+            from QueueDB.array_job import sync_array_parent
+
+            sync_array_parent(self)
+        except Exception:
+            import logging
+
+            logging.getLogger("BioQueue").exception(
+                "Failed to update array parent for job %s", self.pk
+            )
+
+    def terminate_job(self, sync=True):
         # Only a job the worker may still be executing should record a stop.
         # Setting ter on an already interrupted (or finished) job makes the
         # next resume kill itself and land back on Interrupted.
@@ -418,9 +456,14 @@ class Job(_OwnerModel):
                 pass
         if self.is_executable == 0:
             for child_job in Job.objects.filter(parent_job=self):
-                child_job.terminate_job()
+                child_job.terminate_job(sync=False)
+            if sync:
+                self._sync_array_parent()
+            return
+        if sync and self.parent_job_id:
+            self._sync_array_parent()
 
-    def rerun_job(self, insitu=0):
+    def rerun_job(self, insitu=0, sync=True):
         if not self.locked:
             self.status = 0
             self.resume = 0
@@ -445,11 +488,42 @@ class Job(_OwnerModel):
             ).save()
             if self.is_executable == 0:
                 for child_job in Job.objects.filter(parent_job=self):
-                    # no need to delete files, since they are moved to the parent folder
-                    # and get taken care when the parent job reruns.
-                    child_job.rerun_job()
+                    # Outputs sit in this parent's result folder. A clean rerun
+                    # removes that folder; each child clears its own subfolder
+                    # when the worker starts it.
+                    child_job.rerun_job(insitu, sync=False)
+            if sync and (self.parent_job_id or self.is_executable == 0):
+                self._sync_array_parent()
 
-    def resume_job(self, rollback):
+    def resume_job(self, rollback, include_finished=True, sync=True):
+        """Queue this job again. ``rollback`` None keeps the current step.
+
+        An array parent resumes each unlocked child. Finished children are
+        included only when ``include_finished`` is set (a chosen step). A
+        child that is running or waiting for resources is left alone.
+        Returns how many jobs were queued (children, for a parent).
+        """
+        if self.locked:
+            return 0
+        if self.is_executable == 0:
+            statuses = [JobStatus.WAITING, JobStatus.WRONG, JobStatus.INTERRUPTED]
+            if include_finished:
+                statuses.append(JobStatus.FINISHED)
+            children = list(Job.objects.filter(parent_job=self, locked=0, status__in=statuses))
+            if not children:
+                return 0
+            for child_job in children:
+                child_job.resume_job(rollback, include_finished=include_finished, sync=False)
+            self._write_resume(self.resume if rollback is None else rollback)
+            if sync:
+                self._sync_array_parent()
+            return len(children)
+        self._write_resume(self.resume if rollback is None else rollback)
+        if sync and self.parent_job_id:
+            self._sync_array_parent()
+        return 1
+
+    def _write_resume(self, rollback):
         if not self.locked:
             self.resume = rollback
             self.status = 0
@@ -495,6 +569,8 @@ class Job(_OwnerModel):
                     msg=self.job_name + " (" + str(self.id) + ") " + "is done.",
                     user=self.user,
                 ).save()
+            if self.parent_job_id:
+                self._sync_array_parent()
 
     def set_result(self, value):
         if not self.locked:
@@ -505,6 +581,8 @@ class Job(_OwnerModel):
         if not self.locked:
             self.status = status
             self.save()
+            if self.parent_job_id:
+                self._sync_array_parent()
 
     def set_wait(self, for_what):
         if not self.locked:
@@ -659,7 +737,7 @@ class Training(models.Model):
         if self.mem:
             try:
                 return str(round(float(self.mem) / 1024 / 1024 / 1024, 2)) + "GB"
-            except:
+            except Exception:
                 return ""
         else:
             return "-"
@@ -668,7 +746,7 @@ class Training(models.Model):
         if self.vrt_mem:
             try:
                 return str(round(float(self.vrt_mem) / 1024 / 1024 / 1024, 2)) + "GB"
-            except:
+            except Exception:
                 return ""
         else:
             return "-"
@@ -836,6 +914,27 @@ class NotificationHook(models.Model):
         return destination_summary(self.provider, self.config)
 
 
+class ApiIdempotency(models.Model):
+    """Stored response for one agent POST, keyed by account and Idempotency-Key.
+
+    A retry with the same key and the same body returns this response instead of
+    creating another job or protocol. ``status_code`` 0 means the first request
+    has not finished.
+    """
+
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="api_idempotency")
+    key = models.CharField(max_length=200)
+    request_hash = models.CharField(max_length=64)
+    status_code = models.PositiveSmallIntegerField(default=0)
+    response_body = models.TextField(blank=True, default="")
+    created = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["user", "key"], name="api_idempotency_user_key"),
+        ]
+
+
 @receiver(post_save, sender=User)
 def create_user_profile(sender, instance, created, **kwargs):
     if created:
@@ -955,6 +1054,16 @@ def _recompute_protocol_ver(proto):
                 for s in steps
             ]
             payload = json.dumps(canon, separators=(",", ":"), ensure_ascii=False)
+        # Stored scripts and assets change what a step runs. A protocol with
+        # no files keeps the hash it had before bundles existed.
+        try:
+            from QueueDB.protocol_bundle import bundle_digest
+
+            digest = bundle_digest(proto.id)
+        except Exception:
+            digest = ""
+        if digest:
+            payload += "\nbundle:" + digest
         sig = hashlib.md5(payload.encode("utf-8")).hexdigest()
         if proto.ver != sig:
             proto.ver = sig
@@ -970,6 +1079,44 @@ def step_changed(sender, instance, created, **kwargs):
         _recompute_protocol_ver(instance.parent)
     except Exception:
         pass
+
+
+def blocking_live_jobs(instances):
+    """Live jobs that deleting ``instances`` would remove, including cascades."""
+    job_ids = []
+    protocol_ids = []
+    for obj in instances:
+        if isinstance(obj, Job) and obj.pk:
+            job_ids.append(obj.pk)
+        elif isinstance(obj, ProtocolList) and obj.pk:
+            protocol_ids.append(obj.pk)
+    found = {}
+    if protocol_ids:
+        for job in Job.objects.filter(protocol_id__in=protocol_ids, status__in=LIVE_JOB_STATUSES):
+            found[job.pk] = job
+    if job_ids:
+        seen = set(job_ids)
+        frontier = list(job_ids)
+        for job in Job.objects.filter(pk__in=job_ids, status__in=LIVE_JOB_STATUSES):
+            found[job.pk] = job
+        while frontier:
+            children = list(Job.objects.filter(parent_job_id__in=frontier))
+            frontier = []
+            for child in children:
+                if child.pk in seen:
+                    continue
+                seen.add(child.pk)
+                if child.status in LIVE_JOB_STATUSES:
+                    found[child.pk] = child
+                frontier.append(child.pk)
+    return list(found.values())
+
+
+@receiver(pre_delete, sender=Job, dispatch_uid="job_refuse_live_delete")
+def job_refuse_live_delete(sender, instance, **kwargs):
+    # Covers instance.delete(), QuerySet.delete(), and cascades from a parent
+    # job, a protocol, or the owning user. Runs before any DELETE SQL.
+    instance._refuse_live_delete()
 
 
 @receiver(pre_delete, sender=Sample, dispatch_uid="sample_delete_signal")

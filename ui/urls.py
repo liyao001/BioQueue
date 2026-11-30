@@ -1,16 +1,20 @@
 from django.urls import path
 
-from .views import archives
-from .views import auth
-from .views import dag
-from .views import environments
-from .views import jobs
-from .views import notifications
-from .views import protocols
-from .views import references
-from .views import runners
-from .views import users
-from .views import workspaces
+from .views import (
+    access,
+    archives,
+    auth,
+    dag,
+    environments,
+    igv,
+    jobs,
+    notifications,
+    protocols,
+    references,
+    runners,
+    users,
+    workspaces,
+)
 
 app_name = "ui3"
 
@@ -26,6 +30,10 @@ urlpatterns = [
     path("notifications/<int:pk>/edit/", notifications.notification_edit, name="notification_edit"),
     path("notifications/<int:pk>/delete/", notifications.notification_delete, name="notification_delete"),
     path("notifications/<int:pk>/test/", notifications.notification_test, name="notification_test"),
+    path("cross-access/", access.cross_access_list, name="cross_access"),
+    path("cross-access/new/", access.cross_access_create, name="cross_access_create"),
+    path("cross-access/<int:pk>/update/", access.cross_access_update, name="cross_access_update"),
+    path("cross-access/<int:pk>/delete/", access.cross_access_delete, name="cross_access_delete"),
     path("users/", users.user_list, name="users"),
     path("users/new/", users.user_create, name="user_create"),
     path("users/<int:pk>/activate/", users.user_activate, name="user_activate"),
@@ -74,10 +82,12 @@ urlpatterns = [
     path("jobs/<int:pk>/logs/", jobs.job_logs, name="job_logs"),
     path("jobs/<int:pk>/files/", jobs.job_files, name="job_files"),
     path("jobs/<int:pk>/files/download/", jobs.job_file_download, name="job_file_download"),
+    path("jobs/<int:pk>/files/bytes/", jobs.job_file_bytes, name="job_file_bytes"),
     path("jobs/<int:pk>/files/preview/", jobs.job_file_preview, name="job_file_preview"),
     path("jobs/<int:pk>/files/rename/", jobs.job_file_rename, name="job_file_rename"),
     path("jobs/<int:pk>/files/delete/", jobs.job_file_delete, name="job_file_delete"),
     path("archives/", archives.archive_list, name="archives"),
+    path("archives/<int:pk>/download/", archives.archive_download, name="archive_download"),
     path("protocols/options/environments/", protocols.environment_options, name="environment_options"),
     path("protocols/", protocols.protocol_list, name="protocols"),
     path("protocols/new/", protocols.protocol_create, name="protocol_create"),
@@ -87,7 +97,11 @@ urlpatterns = [
     path("protocols/step-row/", protocols.protocol_step_row, name="protocol_step_row"),
     path("protocols/<int:pk>/", protocols.protocol_detail, name="protocol_detail"),
     path("protocols/<int:pk>/export/", protocols.protocol_export, name="protocol_export"),
+    path("protocols/<int:pk>/bundle/", protocols.protocol_bundle_export, name="protocol_bundle_export"),
+    path("protocols/<int:pk>/bundle/files/", protocols.protocol_bundle_upload, name="protocol_bundle_upload"),
+    path("protocols/<int:pk>/bundle/files/delete/", protocols.protocol_bundle_delete_file, name="protocol_bundle_delete_file"),
     path("protocols/<int:pk>/update/", protocols.protocol_update, name="protocol_update"),
+    path("protocols/<int:pk>/convert-template/", protocols.protocol_convert_template, name="protocol_convert_template"),
     path("protocols/<int:pk>/template/edit/", protocols.protocol_template_edit, name="protocol_template_edit"),
     path("protocols/<int:pk>/delete/", protocols.protocol_delete, name="protocol_delete"),
     path("protocols/<int:pk>/clone/", protocols.protocol_clone, name="protocol_clone"),
@@ -117,6 +131,10 @@ urlpatterns = [
     path("references/new/", references.reference_create, name="reference_create"),
     path("references/<int:pk>/edit/", references.reference_edit, name="reference_edit"),
     path("references/<int:pk>/delete/", references.reference_delete, name="reference_delete"),
+    path("igv/", igv.igv_page, name="igv"),
+    path("igv/track/", igv.igv_track, name="igv_track"),
+    path("igv/jobs/", igv.igv_jobs, name="igv_jobs"),
+    path("igv/files/", igv.igv_files, name="igv_files"),
     path("dag/", dag.dag_page, name="dag"),
     path("dag/graph/", dag.dag_graph, name="dag_graph"),
     path("dag/search/", dag.dag_search, name="dag_search"),

@@ -1,5 +1,9 @@
 {% load ui3_tags %}
-<div id="archive-table" class="card bg-base-100 shadow-sm overflow-x-auto">
+<div id="archive-table" class="card bg-base-100 shadow-sm overflow-x-auto"
+     {% if archives_pending %}hx-get="{{ request.get_full_path }}" hx-trigger="every 5s" hx-swap="outerHTML"{% endif %}>
+  {% if archives_pending %}
+  <p class="px-4 pt-3 text-xs opacity-70" role="status">Archives in progress. This list updates every few seconds.</p>
+  {% endif %}
   <table class="table table-sm">
     <thead>
       <tr>
@@ -26,11 +30,20 @@
         <td>{{ a.ui3_status }}</td>
         <td class="text-sm break-words">{{ a.description|default:"" }}</td>
         <td class="text-sm break-all">{{ a.shared_with|default:"" }}</td>
-        <td class="font-mono text-xs break-all">{{ a.archive_file|default:"" }}</td>
+        <td class="text-sm">
+          {% if a.ui3_ready %}
+          <a class="ui-btn ui-btn-primary" href="{% url 'ui3:archive_download' a.id %}">Download</a>
+          <div class="font-mono text-xs break-all mt-1" title="{{ a.archive_file }}">{{ a.ui3_name }} · {{ a.ui3_size }}</div>
+          {% elif a.ui3_note %}
+          <span class="text-xs break-words">{{ a.ui3_note }}</span>
+          {% else %}
+          <span class="text-xs opacity-70">Not ready</span>
+          {% endif %}
+        </td>
         <td class="text-xs opacity-80 whitespace-nowrap">{{ a.create_time|date:"Y-m-d H:i" }}</td>
       </tr>
       {% empty %}
-      <tr><td colspan="8" class="opacity-70">No archives queued yet. Select result files on a job and queue an archive.</td></tr>
+      <tr><td colspan="8" class="opacity-70">No archives yet. Open a job and choose Archive job.</td></tr>
       {% endfor %}
     </tbody>
   </table>

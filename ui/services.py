@@ -13,12 +13,17 @@ from functools import reduce
 from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
 from django.db.models import Q
+from django.db.utils import NotSupportedError
+from django.utils import timezone
 
 from QueueDB.models import (
+    LIVE_JOB_STATUSES,
     Audition,
+    CrossAccess,
     FileArchive,
     Job,
     JobStatus,
+    LiveJobError,
     NotificationHook,
     ProtocolList,
     ProtocolShortcut,
@@ -34,24 +39,27 @@ from QueueDB.protocol_template import (
     TOKEN_RE,
     ProtocolTemplateError,
     build_records,
-    expand_document,
     expand_job,
     is_template_payload,
     normalize_template,
-    outline_document,
     parse_sample_sheet,
     resolve_template_environments,
-    split_input_files,
     template_input_files,
     template_step_items,
 )
 
 from .http import csv_ints, delegate_for, int_or_none
-from .template_editor import blank_template_document, edit_template_document, read_template_form, template_editor_context
-
+from .template_editor import (  # noqa: F401  protocol views call these through services
+    apply_posted_block_names,
+    blank_template_document,
+    edit_template_document,
+    read_template_form,
+    template_editor_context,
+)
 
 PAGE_SIZE_DEFAULT = 12
 PAGE_SIZE_MAX = 100
+RESULTS_PICKER_PAGE_SIZE = 20
 
 STATUS_BADGE = {
     JobStatus.WRONG: "badge-error",
@@ -400,7 +408,7 @@ def find_dependents(user, job, depth=1):
         )
         if not level_pairs:
             break
-        new_frontier = {jid: uid for jid, uid in level_pairs}
+        new_frontier = dict(level_pairs)
         level_ids = set(new_frontier.keys())
         all_found_ids |= level_ids
         visited_ids |= level_ids
@@ -749,11 +757,21 @@ def step_command_preview(step, max_len=STEP_COMMAND_MAX):
 class JobActionError(ValueError):
     """User-facing job mutation failure."""
 
+    def __init__(self, message, code=""):
+        super().__init__(message)
+        self.code = code
+
 
 def mark_job_finished(job, *, snapshot=True):
     """Mark a job finished (audit + optional ``.snapshot.ini``), matching legacy mark-finished."""
     if job.locked:
         raise JobActionError("This job is locked, please unlock first.")
+    if getattr(job, "is_executable", 1) == 0:
+        pending = Job.objects.filter(parent_job_id=job.id).exclude(status=JobStatus.FINISHED).count()
+        if pending:
+            raise JobActionError(
+                "This array finishes when every task finishes. {} task(s) are still open.".format(pending)
+            )
     job.set_done()
     if snapshot:
         try:
@@ -787,6 +805,13 @@ def resume_job_from(job, rollback_to=None):
         target = min(max(int(rollback_to), 0), max_step) if n_steps else max(int(rollback_to), 0)
         if target > current:
             target = current
+    if getattr(job, "is_executable", 1) == 0:
+        resumed = job.resume_job(None if rollback_to is None else target, include_finished=rollback_to is not None)
+        if not resumed:
+            raise JobActionError(
+                "No array task can be resumed. Rerun the array to run finished tasks again."
+            )
+        return job
     job.resume_job(target)
     return job
 
@@ -844,7 +869,7 @@ def resolve_shortcut_href(sc, job):
     href = (sc.href_template or "").replace("{id}", str(job.id))
     extra = (sc.params_template or "").replace("{id}", str(job.id)).strip()
     if extra:
-        if extra.startswith("?") or extra.startswith("&") or extra.startswith("/"):
+        if extra.startswith(("?", "&", "/")):
             href += extra
         else:
             href += ("&" if "?" in href else "?") + extra
@@ -857,6 +882,7 @@ def shortcut_is_mark_finished(href):
 
     path = (urlparse(href).path or "").rstrip("/").lower()
     return path.endswith("mark-finished")
+
 
 def shortcut_card_entry(sc, job):
     """Shape a shortcut for the job card menu (external link or in-app HTMX action)."""
@@ -995,8 +1021,8 @@ def find_share_recipient(username):
         raise ShareProtocolError("That username is too long.")
     try:
         return User.objects.get(username=name)
-    except User.DoesNotExist:
-        raise ShareProtocolError("The person you want to share with doesn't exist.")
+    except User.DoesNotExist as exc:
+        raise ShareProtocolError("The person you want to share with doesn't exist.") from exc
 
 
 def _copy_step(step, protocol, user, env):
@@ -1044,6 +1070,7 @@ def share_protocol(src, recipient):
         if step.env_id:
             env = _recipient_environment(step.env.name, recipient.id) or step.env
         _copy_step(step, dest, recipient, env)
+    _copy_protocol_bundle(src.id, dest.id)
     _recompute_protocol_ver(dest)
     return dest, added_envs, added_refs
 
@@ -1066,12 +1093,132 @@ def clone_protocol(src, name, user, copy_description=True, copy_shortcuts=False)
         )
     if copy_shortcuts:
         clone_shortcuts(src, dest, user)
-    if (getattr(dest, "template", "") or "").strip():
-        _recompute_protocol_ver(dest)
+    _copy_protocol_bundle(src.id, dest.id)
+    # The version covers steps (or the template) and any stored scripts.
+    _recompute_protocol_ver(dest)
     return dest
 
 
-PROTOCOL_WILDCARD_RE = re.compile(r"\{\{(.*?)\}\}", re.IGNORECASE | re.DOTALL)
+def _placeholder_bodies(text):
+    """Interiors of outermost {{...}} tokens, keeping a nested {{reference}}.
+
+    A non-greedy match stops at the first }}, so
+    {{GenomeFasta||{{HG38_PRIMARY_FA}}}} used to be read as
+    GenomeFasta||{{HG38_PRIMARY_FA and the reference default was lost.
+    """
+    bodies = []
+    raw = text or ""
+    index = 0
+    length = len(raw)
+    while index < length:
+        start = raw.find("{{", index)
+        if start < 0:
+            break
+        depth = 1
+        cursor = start + 2
+        while cursor < length and depth:
+            if raw.startswith("{{", cursor):
+                depth += 1
+                cursor += 2
+            elif raw.startswith("}}", cursor):
+                depth -= 1
+                cursor += 2
+            else:
+                cursor += 1
+        if depth:
+            break
+        bodies.append(raw[start + 2:cursor - 2])
+        index = cursor
+    return bodies
+
+
+def _stray_braces(text):
+    """True when { or } appears outside a balanced {{...}} token."""
+    raw = text or ""
+    index = 0
+    length = len(raw)
+    while index < length:
+        if raw.startswith("{{", index):
+            depth = 1
+            index += 2
+            while index < length and depth:
+                if raw.startswith("{{", index):
+                    depth += 1
+                    index += 2
+                elif raw.startswith("}}", index):
+                    depth -= 1
+                    index += 2
+                elif raw[index] in "{}":
+                    return True
+                else:
+                    index += 1
+            if depth:
+                return True
+            continue
+        if raw[index] in "{}":
+            return True
+        index += 1
+    return False
+
+
+def _parameter_default_text(default):
+    """Default that can be stored as one key=value entry.
+
+    Semicolons separate entries. A {{Reference}} default is kept so the
+    worker can resolve it; a stray brace is not part of one value.
+    """
+    if ";" in (default or "") or _stray_braces(default):
+        return ""
+    return default or ""
+
+
+def _scaffold_name_ok(name, *, legacy):
+    """Reject keys that cannot be one parameter entry.
+
+    Legacy keys are Key||default, and that default may be {{Reference}}.
+    The key itself still cannot contain braces.
+    """
+    if not name or ";" in name:
+        return False
+    key = name.split("||", 1)[0]
+    if "{" in key or "}" in key:
+        return False
+    if not legacy and ("{" in name or "}" in name):
+        return False
+    if legacy and "||" in name and _stray_braces(name.split("||", 1)[1]):
+        return False
+    return True
+
+
+def _placeholder_names(body):
+    """Parameter or reference names in one token, including a nested default."""
+    head, separator, default = (body or "").partition("||")
+    name = head.split(":")[0].strip()
+    if name:
+        yield name
+    if separator:
+        for inner in _placeholder_bodies(default):
+            yield from _placeholder_names(inner)
+
+
+def _reference_names_in_text(text):
+    names = []
+    seen = set()
+    for ref_name in _placeholder_names_in_text(text):
+        root = ref_name.split(".")[0]
+        if not ref_name or root in ("sample", "samples", "shared", "index"):
+            continue
+        if any(char in ref_name for char in "{};"):
+            continue
+        if ref_name not in seen:
+            seen.add(ref_name)
+            names.append(ref_name)
+    return names
+
+
+def _placeholder_names_in_text(text):
+    for body in _placeholder_bodies(text):
+        yield from _placeholder_names(body)
 
 
 def _cluster_parameter_assignments(text):
@@ -1133,17 +1280,7 @@ def _needs_owned_named_copy(model, owner_id, name):
 
 
 def _reference_token_names(text):
-    names = []
-    seen = set()
-    for token in PROTOCOL_WILDCARD_RE.findall(text or ""):
-        ref_name = (token or "").split(":")[0].split("||")[0].strip()
-        root = ref_name.split(".")[0]
-        if not ref_name or root in ("sample", "samples", "shared", "index"):
-            continue
-        if ref_name not in seen:
-            seen.add(ref_name)
-            names.append(ref_name)
-    return names
+    return _reference_names_in_text(text)
 
 
 def _clone_environment(src, recipient):
@@ -1332,12 +1469,8 @@ def protocol_json_payload(protocol, user=None):
         refs = {}
         if user is not None:
             known = {r.name: (r.description or "") for r in visible_references(user)}
-            for token in PROTOCOL_WILDCARD_RE.findall(raw_template):
-                ref_name = (token or "").split(":")[0].split("||")[0].strip()
-                root = ref_name.split(".")[0]
-                if root in ("sample", "samples", "shared", "index"):
-                    continue
-                if ref_name and ref_name in known and ref_name not in refs:
+            for ref_name in _reference_names_in_text(raw_template):
+                if ref_name in known and ref_name not in refs:
                     refs[ref_name] = known[ref_name]
         data["reference"] = refs
         data["environment"] = protocol_environment_section(protocol)
@@ -1358,9 +1491,8 @@ def protocol_json_payload(protocol, user=None):
     if user is not None:
         known = {r.name: (r.description or "") for r in visible_references(user)}
         for step in steps_out:
-            for token in PROTOCOL_WILDCARD_RE.findall(step.get("parameter") or ""):
-                ref_name = (token or "").split(":")[0].strip()
-                if ref_name and ref_name in known and ref_name not in refs:
+            for ref_name in _reference_names_in_text(step.get("parameter") or ""):
+                if ref_name in known and ref_name not in refs:
                     refs[ref_name] = known[ref_name]
     return {
         "name": protocol.name,
@@ -1421,13 +1553,13 @@ def import_protocol_from_json(user, payload):
         try:
             template = normalize_template(payload)
         except ProtocolTemplateError as exc:
-            raise ProtocolImportError(str(exc))
+            raise ProtocolImportError(str(exc)) from exc
         with transaction.atomic():
             env_notes = _import_environments(owner, payload.get("environment"))
             try:
                 resolve_template_environments(json.loads(template), owner.id)
             except ProtocolTemplateError as exc:
-                raise ProtocolImportError(str(exc))
+                raise ProtocolImportError(str(exc)) from exc
             proto = ProtocolList.objects.create(
                 name=name, description=description, user=owner, template=template
             )
@@ -1465,21 +1597,425 @@ def import_protocol_from_json(user, payload):
     return proto, missing, env_notes
 
 
-def import_protocol_from_upload(user, upload):
+def _copy_protocol_bundle(src_id, dest_id):
+    from QueueDB.protocol_bundle import copy_bundle, delete_bundle
+
+    try:
+        copy_bundle(src_id, dest_id)
+    except Exception:
+        delete_bundle(dest_id)
+        raise
+
+
+def list_protocol_bundle(protocol):
+    from QueueDB.protocol_bundle import list_files
+
+    if protocol is None:
+        return {"scripts": [], "assets": []}
+    listed = list_files(protocol.id)
+    for role, token_kind in (("scripts", "Script"), ("assets", "Asset")):
+        for item in listed[role]:
+            item["token"] = "{{{{{}:{}}}}}".format(token_kind, item["name"])
+            item["bare"] = "{}/{}".format(role, item["name"])
+    return listed
+
+
+def save_protocol_bundle_file(protocol, role, upload):
+    from QueueDB.protocol_bundle import (
+        MAX_FILE_BYTES,
+        ProtocolBundleError,
+        clean_relative,
+        write_file,
+    )
+
     if upload is None:
-        raise ProtocolImportError("Choose a protocol JSON file.")
+        raise ProtocolBundleError("Choose a file.")
     size = getattr(upload, "size", None) or 0
-    if size > MAX_PROTOCOL_JSON_BYTES:
-        raise ProtocolImportError("File is too large (max 1 MB).")
-    raw = upload.read()
+    if size > MAX_FILE_BYTES:
+        raise ProtocolBundleError("File is too large (max 8 MB).")
+    raw_name = (getattr(upload, "name", None) or "").replace("\\", "/").strip()
+    if "/" in raw_name:
+        raise ProtocolBundleError("That file name is not allowed.")
+    name = clean_relative(raw_name)
+    data = upload.read()
+    if len(data) > MAX_FILE_BYTES:
+        raise ProtocolBundleError("File is too large (max 8 MB).")
+    stored = write_file(protocol.id, role, name, data)
+    # Scripts are part of what a job runs, so they are part of the version.
+    _recompute_protocol_ver(protocol)
+    return stored
+
+
+def delete_protocol_bundle_file(protocol, role, name):
+    from QueueDB.protocol_bundle import delete_file
+
+    delete_file(protocol.id, role, name)
+    _recompute_protocol_ver(protocol)
+
+
+def delete_protocol_bundle(protocol_id):
+    from QueueDB.protocol_bundle import delete_bundle
+
+    delete_bundle(protocol_id)
+
+
+_INPUT_SLOT_RE = re.compile(r"\{\{InputFile:(\d+)\}\}")
+# Placeholders that name earlier steps by position. A template's expanded list
+# interleaves samples, so these point somewhere else after conversion.
+_STEP_OUTPUT_RE = re.compile(r"\{\{(?:LastOutput|Output|Suffix)(?::|\}\})", re.IGNORECASE)
+
+
+def _per_sample_text(text):
+    """Rewrite one-job placeholders to the running sample's values."""
+    text = _INPUT_SLOT_RE.sub(lambda match: "{{{{sample.r{}}}}}".format(match.group(1)), text or "")
+    text = text.replace("{{InputFile}}", "{{sample.files}}")
+    # Each sample needs its own output names; prefix is {{JobName}}_<sample>.
+    return text.replace("{{JobName}}", "{{sample.prefix}}")
+
+
+def template_document_from_steps(protocol, per_sample=True):
+    """A template document built from a step protocol's commands.
+
+    ``per_sample`` puts every command inside For each sample and rewrites
+    {{InputFile:N}}, {{InputFile}}, and {{JobName}} to the sample's files and
+    prefix. Otherwise every command runs once, unchanged. Returns
+    ``(document, notes)``; notes are things to check after converting.
+    """
+    steps = list(protocol_steps(protocol))
+    if not steps:
+        raise ProtocolTemplateError("This protocol has no steps to convert.")
+    group = 1
+    if per_sample:
+        for step in steps:
+            for text in (step.parameter, step.version_check):
+                for slot in _INPUT_SLOT_RE.findall(text or ""):
+                    group = max(group, int(slot))
+    items = []
+    positional = []
+    for number, step in enumerate(steps, start=1):
+        parameter = step.parameter or ""
+        version_check = step.version_check or ""
+        if _STEP_OUTPUT_RE.search(parameter) or _STEP_OUTPUT_RE.search(version_check):
+            positional.append(str(number))
+        if per_sample:
+            parameter = _per_sample_text(parameter)
+            version_check = _per_sample_text(version_check)
+        item = {"software": step.software, "parameter": parameter}
+        if version_check.strip():
+            item["version_check"] = version_check
+        if step.env_id:
+            item["env"] = step.env.name
+        if step.force_local:
+            item["force_local"] = True
+        if step.gpu_step:
+            item["gpu_step"] = True
+        items.append(item)
+    pipeline = [{"map": "samples", "steps": items}] if per_sample else items
+    document = {
+        "samples": {"group": group, "name": "rep{{index}}", "fields": {}},
+        "blocks": {},
+        "pipeline": pipeline,
+    }
+    notes = []
+    if per_sample and group > 1:
+        notes.append(
+            "Files per sample is {} because the commands use {{{{InputFile:{}}}}}.".format(group, group)
+        )
+    if positional:
+        notes.append(
+            "Check command{} {}: placeholders such as {{{{LastOutput}}}} name earlier steps by position, "
+            "and a template runs every sample's commands in one list. Use an output name instead.".format(
+                "s" if len(positional) > 1 else "", ", ".join(positional)
+            )
+        )
+    if not per_sample:
+        notes.append(
+            "Every command runs once. Add For each sample for the commands that repeat per sample."
+        )
+    return document, notes
+
+
+def convert_protocol_to_template(user, src, name, per_sample=True):
+    """Create a template protocol from a step protocol. The original is left as it is."""
+    document, notes = template_document_from_steps(src, per_sample=per_sample)
+    owner = delegate_for(user)
+    template = normalize_template(document)
+    resolve_template_environments(json.loads(template), owner.id)
+    dest = ProtocolList.objects.create(
+        name=(name or "").strip() or "{} (template)".format(src.name),
+        description=src.description,
+        user=owner,
+        template=template,
+    )
+    _copy_protocol_bundle(src.id, dest.id)
+    _recompute_protocol_ver(dest)
+    return dest, notes
+
+
+def template_starters():
+    """Starter templates for the New Template page."""
+    from .template_examples import list_examples
+
+    return list_examples()
+
+
+def template_starter(key):
+    """``(document, description)`` for a starter key; unknown keys give the blank starter."""
+    from .template_examples import example_document
+
+    return example_document(key)
+
+
+class ProtocolDeleteError(ValueError):
+    """User-facing reason a protocol was not deleted."""
+
+
+def delete_protocol(proto):
+    """Delete a protocol, its jobs, and its stored files.
+
+    Jobs cascade with the protocol. A running or resource-locked job would be
+    orphaned, so the protocol stays until those jobs are stopped.
+    """
+    from django.db.models import ProtectedError
+
+    from QueueDB.models import blocking_live_jobs
+
+    live = blocking_live_jobs([proto])
+    if live:
+        job = min(live, key=lambda row: row.pk)
+        raise ProtocolDeleteError(
+            "Stop job #{} before deleting this protocol. {} job(s) using it are still active.".format(
+                job.pk, len(live)
+            )
+        )
+    protocol_id = proto.id
+    try:
+        with transaction.atomic():
+            proto.delete()
+    except LiveJobError as exc:
+        raise ProtocolDeleteError(str(exc)) from exc
+    except ProtectedError as exc:
+        raise ProtocolDeleteError(
+            "This protocol has archived jobs or files. Remove those archives first."
+        ) from exc
+    delete_protocol_bundle(protocol_id)
+
+
+def protocol_bundle_filename(name):
+    json_name = protocol_json_filename(name)
+    if json_name.endswith(".json"):
+        return json_name[: -len(".json")] + ".zip"
+    return json_name + ".zip"
+
+
+def _bundle_reference_document(protocol, user):
+    payload = protocol_json_payload(protocol, user)
+    described = payload.get("reference") or {}
+    known = {}
+    if user is not None:
+        known = {row.name: row for row in visible_references(user)}
+    document = {}
+    for name, description in described.items():
+        row = known.get(name)
+        document[name] = {
+            "description": "" if description is None else str(description),
+            "path": row.path if row is not None else "",
+        }
+    return document
+
+
+def _safe_env_filename(name):
+    if re.match(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,50}$", name or ""):
+        return name + ".txt"
+    return ""
+
+
+def protocol_bundle_bytes(protocol, user=None):
+    """Zip of protocol.json, recipes, reference hints, scripts, and assets."""
+    import io
+    import zipfile
+
+    from QueueDB.protocol_bundle import resolve_file
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        payload = protocol_json_payload(protocol, user)
+        archive.writestr("protocol.json", json.dumps(payload, indent=4, sort_keys=True))
+        archive.writestr(
+            "references.json",
+            json.dumps(_bundle_reference_document(protocol, user), indent=4, sort_keys=True),
+        )
+        for env_name, entry in (payload.get("environment") or {}).items():
+            filename = _safe_env_filename(env_name)
+            recipe = "" if not isinstance(entry, dict) else (entry.get("recipe") or "")
+            if filename and str(recipe).strip():
+                archive.writestr("env/" + filename, str(recipe))
+        for role, items in list_protocol_bundle(protocol).items():
+            for item in items:
+                path = resolve_file(protocol.id, role, item["name"])
+                if path is None:
+                    continue
+                with open(path, "rb") as handle:
+                    archive.writestr("{}/{}".format(role, item["name"]), handle.read())
+    return buffer.getvalue()
+
+
+def _zip_member_name(name):
+    relative = (name or "").replace("\\", "/").lstrip("/")
+    if not relative or relative.endswith("/"):
+        return ""
+    parts = relative.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ProtocolImportError("Bundle contains an unsafe path.")
+    if parts[0] == "__MACOSX" or parts[-1] == ".DS_Store":
+        return ""
+    return relative
+
+
+def _read_protocol_bundle(raw):
+    import io
+    import zipfile
+
+    from QueueDB.protocol_bundle import MAX_BUNDLE_BYTES, MAX_FILE_BYTES, MAX_FILES, clean_relative
+
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(raw))
+    except zipfile.BadZipFile as exc:
+        raise ProtocolImportError("Invalid protocol bundle.") from exc
+    payload = None
+    references = {}
+    scripts = []
+    assets = []
+    total = 0
+    members = [info for info in archive.infolist() if not info.is_dir()]
+    if len(members) > MAX_FILES + 32:
+        raise ProtocolImportError("Bundle has too many files.")
+    for info in members:
+        relative = _zip_member_name(info.filename)
+        if not relative:
+            continue
+        if info.file_size > MAX_FILE_BYTES:
+            raise ProtocolImportError("A file in the bundle is too large.")
+        data = archive.read(info)
+        if len(data) > MAX_FILE_BYTES:
+            raise ProtocolImportError("A file in the bundle is too large.")
+        total += len(data)
+        if total > MAX_BUNDLE_BYTES:
+            raise ProtocolImportError("Bundle is too large (max 32 MB).")
+        parts = relative.split("/")
+        if relative == "protocol.json":
+            try:
+                payload = json.loads(data.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ProtocolImportError("protocol.json is not valid JSON.") from exc
+            continue
+        if relative == "references.json":
+            try:
+                references = json.loads(data.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ProtocolImportError("references.json is not valid JSON.") from exc
+            if not isinstance(references, dict):
+                raise ProtocolImportError("references.json must be an object.")
+            continue
+        if parts[0] == "env":
+            continue
+        if parts[0] in ("scripts", "assets") and len(parts) > 1:
+            try:
+                stored = clean_relative("/".join(parts[1:]))
+            except ValueError as exc:
+                raise ProtocolImportError(str(exc)) from exc
+            (scripts if parts[0] == "scripts" else assets).append((stored, data))
+            continue
+        raise ProtocolImportError("Bundle contains an unexpected file: {}.".format(relative))
+    if not isinstance(payload, dict):
+        raise ProtocolImportError("Bundle is missing protocol.json.")
+    return payload, references, scripts, assets
+
+
+def _import_bundle_references(owner, document):
+    created = []
+    for raw_name, spec in (document or {}).items():
+        name = str(raw_name or "").strip()
+        if not name or len(name) > 255:
+            continue
+        if isinstance(spec, str):
+            description, path = spec, ""
+        elif isinstance(spec, dict):
+            description = "" if spec.get("description") is None else str(spec.get("description"))
+            path = "" if spec.get("path") is None else str(spec.get("path")).strip()
+        else:
+            raise ProtocolImportError("Reference '{}' must be an object.".format(name))
+        if not path:
+            continue
+        if len(path) > 500:
+            raise ProtocolImportError("Reference path for '{}' is too long.".format(name))
+        if Reference.objects.filter(Q(user=owner) | Q(user=None), name=name).exists():
+            continue
+        Reference.objects.create(name=name, path=path, description=description, user=owner)
+        created.append(name)
+    return created
+
+
+def import_protocol_bundle(user, raw):
+    """Create a protocol from a bundle zip. Does not run scripts or recipes."""
+    from QueueDB.protocol_bundle import ProtocolBundleError, delete_bundle, write_file
+
+    payload, references, scripts, assets = _read_protocol_bundle(raw)
+    proto = None
+    try:
+        with transaction.atomic():
+            proto, missing, env_notes = import_protocol_from_json(user, payload)
+            # A new protocol owns no files yet. Clear anything left under this
+            # id, which a database can hand out again after a rollback.
+            delete_bundle(proto.id)
+            for name, data in scripts:
+                write_file(proto.id, "scripts", name, data)
+            for name, data in assets:
+                write_file(proto.id, "assets", name, data)
+            created = _import_bundle_references(delegate_for(user), references)
+            _recompute_protocol_ver(proto)
+    except Exception as exc:
+        # The protocol row rolled back. Its files are on disk, not in the
+        # transaction, and must go too, or a later protocol with this id
+        # would pick them up.
+        if proto is not None:
+            delete_bundle(proto.id)
+        if isinstance(exc, ProtocolBundleError):
+            raise ProtocolImportError(str(exc)) from exc
+        raise
+    missing = [name for name in missing if name not in created]
+    return proto, missing, env_notes
+
+
+def _upload_is_zip(raw, name):
+    filename = (name or "").lower()
+    return filename.endswith(".zip") or raw.startswith((b"PK\x03\x04", b"PK\x05\x06"))
+
+
+def import_protocol_from_upload(user, upload):
+    from QueueDB.protocol_bundle import MAX_BUNDLE_BYTES
+
+    if upload is None:
+        raise ProtocolImportError("Choose a protocol file.")
+    # Check the size before reading: read() loads the whole upload into memory.
+    size = getattr(upload, "size", None) or 0
+    if size > MAX_BUNDLE_BYTES:
+        raise ProtocolImportError("File is too large (max 32 MB).")
+    raw = upload.read(MAX_BUNDLE_BYTES + 1)
+    if len(raw) > MAX_BUNDLE_BYTES:
+        raise ProtocolImportError("File is too large (max 32 MB).")
+    if _upload_is_zip(raw, getattr(upload, "name", "")):
+        if len(raw) > MAX_BUNDLE_BYTES:
+            raise ProtocolImportError("File is too large (max 32 MB).")
+        return import_protocol_bundle(user, raw)
     if len(raw) > MAX_PROTOCOL_JSON_BYTES:
         raise ProtocolImportError("File is too large (max 1 MB).")
     try:
         payload = json.loads(raw.decode("utf-8"))
-    except UnicodeDecodeError:
-        raise ProtocolImportError("File is not valid UTF-8.")
-    except json.JSONDecodeError:
-        raise ProtocolImportError("Invalid protocol JSON.")
+    except UnicodeDecodeError as exc:
+        raise ProtocolImportError("File is not valid UTF-8.") from exc
+    except json.JSONDecodeError as exc:
+        raise ProtocolImportError("Invalid protocol JSON.") from exc
     return import_protocol_from_json(user, payload)
 
 
@@ -1492,6 +2028,166 @@ def job_has_archives(job):
         return FileArchive.objects.filter(job=job).count()
     except Exception:
         return 0
+
+
+def _descendant_jobs(root_id):
+    """``(id, status)`` for every job that cascade-deletes with ``root_id``."""
+    found = []
+    frontier = [root_id]
+    seen = {root_id}
+    while frontier:
+        rows = Job.objects.filter(parent_job_id__in=frontier).values_list("id", "status")
+        frontier = []
+        for kid_id, status in rows:
+            if kid_id in seen:
+                continue
+            seen.add(kid_id)
+            found.append((kid_id, status))
+            frontier.append(kid_id)
+    return found
+
+
+def parent_ids_with_live_jobs(root_ids):
+    """Ids from ``root_ids`` that have a running or resource-locked descendant."""
+    roots = []
+    seen_roots = set()
+    for raw in root_ids:
+        if raw is None or raw in seen_roots:
+            continue
+        seen_roots.add(raw)
+        roots.append(raw)
+    if not roots:
+        return set()
+    blocked = set()
+    frontier = list(roots)
+    seen = set(roots)
+    origin = {pk: pk for pk in roots}
+    while frontier:
+        rows = Job.objects.filter(parent_job_id__in=frontier).values_list(
+            "id", "parent_job_id", "status"
+        )
+        frontier = []
+        for kid_id, parent_id, status in rows:
+            root = origin.get(parent_id)
+            if root is None or kid_id in seen:
+                continue
+            seen.add(kid_id)
+            origin[kid_id] = root
+            if status in LIVE_JOB_STATUSES:
+                blocked.add(root)
+            else:
+                frontier.append(kid_id)
+    return blocked
+
+
+def _live_block_message(status, descendants, action):
+    if action == "purge":
+        own_verb = "purging its result files"
+        child_verb = "purging this job's result files"
+    else:
+        own_verb = "deleting it"
+        child_verb = "deleting this job"
+    if status == JobStatus.RUNNING:
+        return "Stop the job before {}. It is still running.".format(own_verb)
+    if status == JobStatus.RESOURCELOCK:
+        return "Stop the job before {}. It is waiting for resources.".format(own_verb)
+    for kid_id, kid_status in descendants:
+        if kid_status == JobStatus.RUNNING:
+            return "Stop running array task #{} before {}.".format(kid_id, child_verb)
+        if kid_status == JobStatus.RESOURCELOCK:
+            return "Stop array task #{} before {}. It is waiting for resources.".format(
+                kid_id, child_verb
+            )
+    return ""
+
+
+def _raise_if_live(status, descendants, action):
+    message = _live_block_message(status, descendants, action)
+    if message:
+        raise JobActionError(message, code="live")
+
+
+def _raise_if_archives(job_ids):
+    try:
+        n_archive = FileArchive.objects.filter(job_id__in=job_ids).count()
+    except Exception:
+        n_archive = 0
+    if n_archive:
+        raise JobActionError(
+            "Job is under protection ({} dependent archives).".format(n_archive),
+            code="archive",
+        )
+
+
+def ensure_job_not_live(job, action="delete"):
+    """Raise when the worker may still be executing this job or an array child."""
+    current = Job.objects.filter(pk=job.pk).only("id", "status").first()
+    if current is None:
+        return
+    _raise_if_live(current.status, _descendant_jobs(current.id), action)
+
+
+def delete_job(job):
+    """Delete a job the worker is not executing, then its result folder.
+
+    Running and resource-locked jobs stay. So does an array parent that still
+    has a live child, because ``parent_job`` cascades. The check and the
+    delete commit together, so a job that starts in between is left in place.
+    """
+    if job.locked:
+        raise JobActionError("This job is locked, please unlock first.", code="locked")
+
+    with transaction.atomic():
+        current = Job.objects.filter(pk=job.pk).first()
+        if current is None:
+            return False
+        if current.locked:
+            raise JobActionError("This job is locked, please unlock first.", code="locked")
+        descendants = _descendant_jobs(current.id)
+        _raise_if_live(current.status, descendants, "delete")
+        tree_ids = [current.id] + [kid_id for kid_id, _status in descendants]
+        _raise_if_archives(tree_ids)
+        # Lock the rows we checked. A claim that flips one to Running makes
+        # this update match fewer rows, and the delete is rolled back.
+        pinned = (
+            Job.objects.filter(pk__in=tree_ids)
+            .exclude(status__in=LIVE_JOB_STATUSES)
+            .update(update_time=timezone.now())
+        )
+        if pinned != len(tree_ids):
+            raise JobActionError(
+                "Stop the job before deleting it. It is still running.",
+                code="live",
+            )
+        try:
+            list(Job.objects.select_for_update().filter(pk__in=tree_ids))
+        except NotSupportedError:
+            pass
+        current.refresh_from_db(fields=["status", "locked"])
+        fresh = _descendant_jobs(current.id)
+        fresh_ids = {kid_id for kid_id, _status in fresh}
+        if fresh_ids - set(tree_ids):
+            raise JobActionError(
+                "This job changed while deleting. Try again.",
+                code="changed",
+            )
+        _raise_if_live(current.status, fresh, "delete")
+        audit_operation(current, "Deleted a job")
+        try:
+            deleted, _details = (
+                Job.objects.filter(pk=current.pk)
+                .exclude(status__in=LIVE_JOB_STATUSES)
+                .delete()
+            )
+        except LiveJobError as exc:
+            raise JobActionError(str(exc), code="live") from exc
+        if not deleted:
+            raise JobActionError(
+                "Stop the job before deleting it. It is still running.",
+                code="live",
+            )
+    maybe_delete_job_files(job)
+    return True
 
 
 def maybe_delete_job_files(job):
@@ -1543,8 +2239,8 @@ def parse_migrate_job_ids(raw):
     for token in text.replace(",", " ").split():
         try:
             ids.append(int(token))
-        except (TypeError, ValueError):
-            raise JobMigrateError("Job IDs must be integers.")
+        except (TypeError, ValueError) as exc:
+            raise JobMigrateError("Job IDs must be integers.") from exc
     if not ids:
         raise JobMigrateError("Job IDs must be integers.")
     return ids
@@ -1937,6 +2633,8 @@ BUILTIN_PARAM_TOKENS = frozenset(
         "Workspace",
         "UserBin",
         "JobName",
+        "Script",
+        "Asset",
     }
 )
 
@@ -2058,8 +2756,13 @@ def sample_scaffold(protocol, input_file=""):
     for record in records:
         row = {"name": record["name"]}
         for key, value in fields.items():
+            def _fill_token(match, record=record):
+                if match.group(1).strip() in ("index", "sample.index"):
+                    return record["index"]
+                return match.group(0)
+
             row[key] = TOKEN_RE.sub(
-                lambda match: record["index"] if match.group(1).strip() in ("index", "sample.index") else match.group(0),
+                _fill_token,
                 "" if value is None else str(value),
             )
         rows.append(row)
@@ -2134,25 +2837,18 @@ def template_context(protocol):
         empty.update(template_active=True, template_source=raw, template_error="Stored template is not a JSON object.")
         return empty
     pretty = json.dumps(document, indent=2, sort_keys=True)
-    schema = document.get("samples") if isinstance(document.get("samples"), dict) else {}
-    try:
-        group = int(schema.get("group") or 1)
-    except (TypeError, ValueError):
-        group = 1
-    group = max(group, 1)
-    dummy = ";".join("file{}".format(index) for index in range(1, group * 2 + 1))
-    error = ""
-    preview = []
-    try:
-        preview = expand_document(document, dummy, "")
-    except ProtocolTemplateError as exc:
-        error = str(exc)
+    from .template_editor import template_preview
+
+    preview = template_preview(document, 2)
     return {
         "template_active": True,
         "template_source": pretty,
-        "template_outline": outline_document(document),
-        "template_preview": preview,
-        "template_error": error,
+        "template_outline": preview["outline"],
+        "template_preview": preview["steps"],
+        "template_preview_files": preview["files"],
+        "template_preview_metadata": preview["metadata"],
+        "template_preview_job_name": preview["job_name"],
+        "template_error": preview["error"],
     }
 
 def runnable_steps(job):
@@ -2203,8 +2899,8 @@ def parameter_scaffold(protocol, user=None, *, input_file="", sample_sheet="", l
             try:
                 schema = json.loads(raw_template).get("samples") or {}
                 group = int(schema.get("group") or 1)
-            except (ValueError, TypeError, AttributeError):
-                raise ProtocolTemplateError("Invalid sample schema.")
+            except (ValueError, TypeError, AttributeError) as exc:
+                raise ProtocolTemplateError("Invalid sample schema.") from exc
             # Prefilled metadata rows do not supply files. Preview each row
             # until real input groups (or explicit sheet files) are available.
             count = max(1, len(parse_sample_sheet(sample_sheet)))
@@ -2218,21 +2914,19 @@ def parameter_scaffold(protocol, user=None, *, input_file="", sample_sheet="", l
     entries = []
     seen = set()
     for text in texts:
-        for match in PROTOCOL_WILDCARD_RE.finditer(text):
-            raw = match.group(1) or ""
+        for raw in _placeholder_bodies(text):
             if legacy:
                 name = raw.split(":")[0].strip()
-                if "{{" in name and "}}" not in name:
-                    name += "}}"
             else:
                 token, separator, default = raw.partition("||")
                 name = token.split(":")[0].strip()
             root = name.split("||", 1)[0].split(".")[0]
             if root in ("sample", "samples", "shared", "index"):
                 continue
-            if not name or ";" in name or "{" in name or "}" in name:
+            if not _scaffold_name_ok(name, legacy=legacy):
                 continue
-            if name.split("||", 1)[0] in predef:
+            bare_name = name.split("||", 1)[0]
+            if bare_name in predef or bare_name.casefold() in ("script", "asset"):
                 continue
             if legacy:
                 if name in seen:
@@ -2258,11 +2952,11 @@ def parameter_scaffold(protocol, user=None, *, input_file="", sample_sheet="", l
         return "".join(entries)
     rendered = []
     for name, values in defaults.items():
-        # Conflicting per-step defaults must stay local to their tokens. A
-        # semicolon cannot be represented in the job parameter field either.
+        # Conflicting per-step defaults must stay local to their tokens.
+        # A semicolon cannot be stored in the job parameter field. A
+        # {{Reference}} default can: the worker resolves it on a later pass.
         default = next(iter(values)) if len(values) == 1 else ""
-        if any(char in default for char in ";{}"):
-            default = ""
+        default = _parameter_default_text(default)
         rendered.append("{}={};".format(name, default))
     return "".join(rendered)
 
@@ -2326,7 +3020,93 @@ def shared_search_jobs(user, q, limit=50):
             qs = qs.filter(id=int(q))
         else:
             qs = qs.filter(job_name__icontains=q)
-    return qs.order_by("-id")[:limit]
+    qs = qs.order_by("-id")
+    if limit is None:
+        return qs
+    return qs[:limit]
+
+
+def page_results_picker_jobs(user, q, page=1, page_size=RESULTS_PICKER_PAGE_SIZE):
+    """One page of picker jobs: the user's own jobs first, then shared jobs.
+
+    ``page`` is clamped. A non-numeric page is treated as page 1.
+    """
+    q = (q or "").strip()
+    if q.isdigit():
+        params = {"id": q, "scope": "own"}
+    elif q:
+        params = {"job_name": q, "scope": "own"}
+    else:
+        params = {"scope": "own"}
+    own_qs = search_jobs(user, params)
+    shared_qs = shared_search_jobs(user, q, limit=None)
+    try:
+        page_size = int(page_size)
+    except (TypeError, ValueError):
+        page_size = RESULTS_PICKER_PAGE_SIZE
+    page_size = max(1, page_size)
+    try:
+        page = int(page or 1)
+    except (TypeError, ValueError):
+        page = 1
+    own_count = own_qs.count()
+    shared_count = shared_qs.count()
+    total = own_count + shared_count
+    num_pages = max(1, (total + page_size - 1) // page_size) if total else 1
+    if page < 1:
+        page = 1
+    if page > num_pages:
+        page = num_pages
+    start = (page - 1) * page_size
+    end = start + page_size
+    jobs = []
+    if start < own_count:
+        for job in own_qs[start:min(end, own_count)]:
+            job.picker_shared = False
+            jobs.append(job)
+    if end > own_count and shared_count:
+        shared_start = max(0, start - own_count)
+        for job in shared_qs[shared_start:end - own_count]:
+            job.picker_shared = True
+            jobs.append(job)
+    return jobs, {
+        "number": page,
+        "num_pages": num_pages,
+        "count": total,
+        "has_previous": page > 1,
+        "has_next": page < num_pages,
+        "previous_page_number": page - 1,
+        "next_page_number": page + 1,
+    }
+
+
+IGV_JOB_PAGE = 15
+
+
+def recent_igv_jobs(user, q="", page=1):
+    """One page of readable top-level jobs for the IGV track picker."""
+    delegate = delegate_for(user)
+    qs = owned_jobs(user, scope="all").filter(parent_job__isnull=True)
+    text = (q or "").strip()
+    if text.isdigit():
+        qs = qs.filter(Q(pk=int(text)) | Q(job_name__icontains=text))
+    elif text:
+        qs = qs.filter(job_name__icontains=text)
+    owner_id = getattr(delegate, "id", None)
+    try:
+        page_number = int(page)
+    except (TypeError, ValueError):
+        page_number = 1
+    job_page = Paginator(qs.order_by("-pk"), IGV_JOB_PAGE).get_page(page_number)
+    rows = [
+        {
+            "id": job.id,
+            "job_name": job.job_name,
+            "shared": job.user_id != owner_id,
+        }
+        for job in job_page.object_list
+    ]
+    return rows, job_page
 
 
 def create_jobs_batch(user, tsv_content, workspace=None):
@@ -2468,14 +3248,19 @@ def create_array_job(user, *, protocol, job_name, job_list, workspace=None, is_g
         try:
             in_file = cols[0]
             param = cols[1]
-            try:
-                is_gpu = int(cols[2]) if len(cols) >= 3 and cols[2] != "" else 0
-            except Exception:
-                is_gpu = 0
+            parent_gpu = 1 if is_gpu_job else 0
+            if len(cols) >= 3 and cols[2] != "":
+                try:
+                    is_gpu = int(cols[2])
+                except Exception:
+                    is_gpu = parent_gpu
+            else:
+                is_gpu = parent_gpu
             try:
                 suffix = cols[3] if len(cols) >= 4 and cols[3] != "" else i
             except Exception:
                 suffix = i
+            parent_result = (parent_job.result or "").replace("\\", "/").strip("/")
             children.append(
                 Job(
                     parent_job=parent_job,
@@ -2488,6 +3273,7 @@ def create_array_job(user, *, protocol, job_name, job_list, workspace=None, is_g
                     user=user,
                     is_gpu_job=is_gpu,
                     array_setting=str(i),
+                    result="{}/{}".format(parent_result, i) if parent_result else "",
                     visibility=0,
                     workspace=workspace,
                     slave=slave,
@@ -2502,10 +3288,15 @@ def create_array_job(user, *, protocol, job_name, job_list, workspace=None, is_g
     return {"parent": parent_job, "created": len(children), "errors": errors}
 
 
+ARCHIVE_QUEUED = 0
+ARCHIVE_WORKING = -1
+ARCHIVE_DONE = 1
+ARCHIVE_FAILED = 2
 ARCHIVE_STATUS = {
-    0: "Queued",
-    -1: "Working",
-    1: "Done",
+    ARCHIVE_QUEUED: "Queued",
+    ARCHIVE_WORKING: "Working",
+    ARCHIVE_DONE: "Ready",
+    ARCHIVE_FAILED: "Failed",
 }
 
 HISTORY_TOKEN_RE = re.compile(r"\{\{History:(\d+)-(.*?)\}\}", re.IGNORECASE | re.DOTALL)
@@ -2731,6 +3522,10 @@ def visible_archives(user):
     return qs.filter(user=delegate_for(user))
 
 
+def get_visible_archive(user, pk):
+    return visible_archives(user).filter(pk=pk).first()
+
+
 def archive_status_label(status):
     try:
         status = int(status)
@@ -2753,12 +3548,18 @@ def valid_share_list(raw):
     return all(len(p) <= 254 and _SHARE_EMAIL_RE.match(p) for p in parts)
 
 
-def create_file_archive(user, job, file_paths, *, raw_files="", description="", shared_with=""):
+def create_file_archive(user, job, file_paths, *, raw_files="", description="", shared_with="", whole_job=False):
     if job is None or job.protocol_id is None:
         return None, "Job has no protocol; cannot archive."
-    paths = [p for p in (file_paths or []) if p]
-    if not paths:
-        return None, "No files to archive."
+    if whole_job:
+        payload = json.dumps({"scope": "result"})
+        stored_raw = raw_files or "result"
+    else:
+        paths = [p for p in (file_paths or []) if p]
+        if not paths:
+            return None, "No files to archive."
+        payload = json.dumps(paths)
+        stored_raw = raw_files or "ph"
     protocol_ver = job.protocol_ver or (job.protocol.ver if job.protocol else "") or ""
     if len(protocol_ver) > 33:
         return None, "Protocol version is too long to archive (max 33 characters)."
@@ -2767,14 +3568,14 @@ def create_file_archive(user, job, file_paths, *, raw_files="", description="", 
         protocol=job.protocol,
         protocol_ver=protocol_ver,
         inputs=job.input_file or "",
-        files=json.dumps(paths),
+        files=payload,
         file_md5s="ph",
         job=job,
-        raw_files=raw_files or "ph",
+        raw_files=stored_raw,
         description=description or "",
         shared_with=shared_with or "",
         archive_file="ph",
-        status=0,
+        status=ARCHIVE_QUEUED,
     )
     return archive, None
 
@@ -2883,8 +3684,8 @@ def _lock_user(target):
 
     try:
         return User.objects.select_for_update().get(pk=target.pk)
-    except User.DoesNotExist:
-        raise UserManageError("Account not found.")
+    except User.DoesNotExist as exc:
+        raise UserManageError("Account not found.") from exc
 
 
 def _locked_active_staff_count(exclude):
@@ -2979,19 +3780,19 @@ def create_managed_user(actor, *, username, password, password_2, email="", firs
     try:
         user.full_clean(exclude=["password"])
     except ValidationError as exc:
-        raise UserManageError("; ".join(msg for msgs in exc.message_dict.values() for msg in msgs))
+        raise UserManageError("; ".join(msg for msgs in exc.message_dict.values() for msg in msgs)) from exc
     try:
         validate_password(password, user)
     except ValidationError as exc:
-        raise UserManageError("; ".join(exc.messages))
+        raise UserManageError("; ".join(exc.messages)) from exc
     user.set_password(password)
     try:
         with transaction.atomic():
             user.save()
             group, _created = Group.objects.get_or_create(name="normal")
             user.groups.add(group)
-    except IntegrityError:
-        raise UserManageError("That username is already taken.")
+    except IntegrityError as exc:
+        raise UserManageError("That username is already taken.") from exc
     return user
 
 
@@ -3021,3 +3822,109 @@ def update_notification_hook(hook, post):
         setattr(hook, key, value)
     hook.save()
     return hook
+
+
+class CrossAccessError(ValueError):
+    """User-facing failure while managing a CrossAccess grant."""
+
+
+def outgoing_cross_access(user):
+    """Grants this account has given. Jobs are owned by the profile delegate."""
+    owner = delegate_for(user)
+    return (
+        CrossAccess.objects.filter(user=owner)
+        .select_related("grantee")
+        .order_by("grantee__username", "id")
+    )
+
+
+def incoming_cross_access(user):
+    """Grants that let this account read someone else's jobs."""
+    delegate = delegate_for(user)
+    return (
+        CrossAccess.objects.filter(grantee=delegate)
+        .select_related("user")
+        .order_by("user__username", "id")
+    )
+
+
+def get_owned_cross_access(user, pk):
+    return outgoing_cross_access(user).filter(pk=pk).first()
+
+
+def _access_bit(allowed):
+    return 1 if allowed else 0
+
+
+def _collapse_cross_access(owner_id, grantee_id, keep_id):
+    """The worker looks up one row per owner/grantee pair."""
+    CrossAccess.objects.filter(user_id=owner_id, grantee_id=grantee_id).exclude(pk=keep_id).delete()
+
+
+def grant_cross_access(user, username, allow_read=True, allow_write=None):
+    """
+    Let another account use this account's jobs.
+
+    The grantee is that user's profile delegate, which is the id the job list
+    and the worker check. Returns (grant, created). ``allow_write`` None keeps
+    an existing grant's stored write flag (no permission check reads it).
+    """
+    owner = delegate_for(user)
+    try:
+        recipient = find_share_recipient(username)
+    except ShareProtocolError as exc:
+        raise CrossAccessError(str(exc)) from exc
+    grantee = delegate_for(recipient)
+    if grantee.id == owner.id:
+        raise CrossAccessError("That account already owns these jobs.")
+    read = _access_bit(allow_read)
+    with transaction.atomic():
+        rows = list(
+            CrossAccess.objects.filter(user=owner, grantee=grantee).order_by("id")
+        )
+        write = _access_bit(allow_write) if allow_write is not None else (rows[0].allow_write if rows else 0)
+        if not read and not write:
+            raise CrossAccessError("Allow read or write access.")
+        if rows:
+            grant = rows[0]
+            grant.allow_read = read
+            grant.allow_write = write
+            grant.save(update_fields=["allow_read", "allow_write"])
+            _collapse_cross_access(owner.id, grantee.id, grant.id)
+            created = False
+        else:
+            grant = CrossAccess.objects.create(
+                user=owner,
+                grantee=grantee,
+                allow_read=read,
+                allow_write=write,
+            )
+            created = True
+    grant.grantee = grantee
+    return grant, created
+
+
+def set_cross_access_flag(grant, name, allowed):
+    if name not in ("allow_read", "allow_write"):
+        raise CrossAccessError("Unknown access flag.")
+    value = _access_bit(allowed)
+    other = "allow_write" if name == "allow_read" else "allow_read"
+    if not value and not getattr(grant, other):
+        # A grant with both off looks revoked but stays listed. Revoke it instead.
+        raise CrossAccessError("Read and write cannot both be off. Revoke access instead.")
+    with transaction.atomic():
+        setattr(grant, name, value)
+        grant.save(update_fields=[name])
+        _collapse_cross_access(grant.user_id, grant.grantee_id, grant.id)
+    return grant
+
+
+def revoke_cross_access(grant):
+    """Remove every grant from this owner to this grantee."""
+    name = grant.grantee.username
+    CrossAccess.objects.filter(user_id=grant.user_id, grantee_id=grant.grantee_id).delete()
+    return name
+
+
+def cross_access_summary(grant):
+    return "read on" if grant.allow_read else "read off"

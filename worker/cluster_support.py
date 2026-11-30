@@ -1,5 +1,4 @@
 #!/usr/bin/env python
-from __future__ import print_function
 import inspect
 import logging
 import numbers
@@ -8,7 +7,7 @@ import time
 
 from django.utils import timezone
 
-from QueueDB.models import Job, Training, _JS_RESOURCELOCK, _JS_RUNNING, _JS_WAITING
+from QueueDB.models import _JS_RESOURCELOCK, _JS_RUNNING, _JS_WAITING, Job, Training
 from worker.queue.constants import STEP_USER_INTERRUPTED
 
 logger = logging.getLogger("BioQueue.cluster_support")
@@ -37,15 +36,17 @@ def if_terminate(job_id):
     """
     Return True if this cluster submission should be cancelled.
 
-    That is a stop flag, or a row the user already moved off Running
-    (for example by resuming). On DB errors, returns False so we do not
-    spuriously cancel cluster work.
+    That is a stop flag, a row the user already moved off Running
+    (for example by resuming), or a row that no longer exists. On DB
+    errors, returns False so we do not spuriously cancel cluster work.
     """
     try:
         job = Job.objects.get(id=job_id)
         # Resume clears ter and sets Waiting. This cluster job is the previous
         # run and must be cancelled before a new claim starts the step again.
         return bool(job.ter) or job.status not in (_JS_RUNNING, _JS_RESOURCELOCK)
+    except Job.DoesNotExist:
+        return True
     except Exception as e:
         logger.warning("if_terminate(%s): %s", job_id, e)
         return False
@@ -64,7 +65,7 @@ def get_cluster_models():
         logger.error("get_cluster_models: cannot list %s: %s", models_path, e)
         return models
     for model_name in names:
-        if not model_name.endswith('.py') or model_name.startswith('_') or model_name.startswith('cluster'):
+        if not model_name.endswith('.py') or model_name.startswith(('_', 'cluster')):
             continue
         models.append(model_name.replace('.py', ''))
     return models
@@ -98,6 +99,19 @@ def _with_extras(fn, *args, extras=None):
     if extras is not None and accepts_extras:
         return fn(*args, extras=extras)
     return fn(*args)
+
+
+def _maybe_fetch_finished(cluster_model, cluster_id, extras):
+    """Copy array tasks that have already finished. Never fail the step."""
+    fetch = getattr(cluster_model, "fetch_finished_tasks", None)
+    if not callable(fetch):
+        return
+    try:
+        fetch(cluster_id, extras)
+    except Exception:
+        logger.exception(
+            "incremental fetch failed for cluster job %s", cluster_id
+        )
 
 
 def _maybe_fetch(cluster_model, cluster_id, extras):
@@ -281,6 +295,11 @@ def _watch_cluster_job(
             if status_code == 1 and pending_tag == 1:
                 pending_tag = 0
                 _sync_job_status(job_id, _JS_RUNNING)
+
+            # Array tasks finish at different times. Copy each finished slot
+            # now; the final fetch still runs when the whole submission ends.
+            if status_code in (1, 2):
+                _maybe_fetch_finished(cluster_model, cluster_id, extras)
 
             if if_terminate(job_id):
                 _release_status_watch(cluster_model, cluster_id, extras)

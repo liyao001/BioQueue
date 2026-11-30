@@ -10,7 +10,7 @@ Jobs can execute locally or through Slurm, LSF, Torque/PBS, or HTCondor.
 
 Read `README.md` for the product overview and setup. The current default stack is
 **QueueDB + ui + worker**. Before changing ui, read
-[`ui/AGENTS.md`](ui/AGENTS.md) for its UI patterns and contribution rules.
+[`ui/README.md`](ui/README.md) for its scope, CSS build, and tests.
 
 ## Architecture and execution flow
 
@@ -55,6 +55,7 @@ use this module; keep their interpretation consistent.
 | --- | --- | --- |
 | Database fields, statuses, audit history | `QueueDB/models.py`, `QueueDB/migrations/` | Tests for affected UI and worker behavior |
 | Job creation, search, permissions, actions | `ui/services.py`, `ui/views/jobs.py` | `ui/tests/test_jobs.py` |
+| Agent HTTP API (`/api/v1/`) and the skill that calls it | `ui/agent_api.py`, `.cursor/skills/bioqueue/SKILL.md` | `ui/tests/test_agent_api.py` |
 | Protocol editing, import/export, step ordering | `ui/views/protocols.py`, `ui/services.py` | `ui/tests/test_protocols.py` |
 | Template expansion or sample sheets | `QueueDB/protocol_template.py`, `worker/queue/task.py` | `ui/tests/test_protocol_template.py`, worker integration tests |
 | Files, previews, downloads, renames, purge | `ui/files.py`, `ui/views/jobs.py` | `ui/tests/test_jobs.py` |
@@ -70,6 +71,7 @@ use this module; keep their interpretation consistent.
 | Worker startup, CLI, import problems | `worker/cli.py`, `bioqueue.py`, `_bootstrap.py`, `django_initial.py` | `worker/tests/test_cli.py`, `test_bootstrap.py` |
 | Site-specific pages and shortcuts | `ui/plugins/`, `ProtocolShortcut` | `ui/tests/test_plugins.py` |
 | Job status notifications | `QueueDB/notifications.py`, `worker/queue/job_queue.py`, `ui/views/notifications.py` | `ui/tests/test_notifications.py`, `worker/tests/test_notifications.py` |
+| Cross-access grants | `ui/views/access.py`, `ui/services.py` | `ui/tests/test_access.py` |
 
 ## Rules and compatibility to preserve
 
@@ -94,7 +96,7 @@ use this module; keep their interpretation consistent.
   `ui/views/plugins/` and are remounted by `ui.plugins.legacy`. Trace imports
   before changing shared behavior or assuming an older module is unused.
 - Keep site-specific additions in the ui plugin hooks (`UI3_PLUGINS` or
-  `ui/plugins/local/`); see `ui/AGENTS.md`.
+  `ui/plugins/local/`); see `ui/README.md`.
 
 ## Configuration and verification
 
@@ -115,6 +117,10 @@ pixi run python manage.py test worker.tests --settings=worker.test_settings
 pixi run python manage.py test ui.tests.test_jobs --settings=ui.test_settings
 ```
 
+Lint and format with Ruff (`pyproject.toml`). `pixi run lint` checks the tree.
+`pixi run lint-fix` applies the safe fixes. `pixi run fmt` formats. Line length
+and `str.format` are not lint failures.
+
 `ui/run_tests.sh` selects its conda environment. `worker/run_tests.sh` prefers
 the environment in `worker/pixi.toml`, then `BIOQUEUE_PYTHON` or an active conda
 environment. Both suites have isolated SQLite settings. ui's settings stub
@@ -127,7 +133,7 @@ to the behavior. Avoid running a production worker merely to verify a change: it
 can claim real queued jobs.
 
 After CSS source changes or templates that need newly generated classes, rebuild
-the checked-in stylesheet as described in `ui/AGENTS.md`:
+the checked-in stylesheet (after `npm ci` in `ui/`):
 
 ```bash
 cd ui

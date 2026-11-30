@@ -218,7 +218,7 @@ class TemplateUiTests(Ui3TestCase):
         self.assertFalse(Job.objects.filter(job_name="no-inputs").exists())
 
     def test_sample_scaffold_uses_declared_fields_and_preserves_parameter_links(self):
-        from ui.services import sample_scaffold, parameter_scaffold
+        from ui.services import parameter_scaffold, sample_scaffold
 
         proto = self._indexed_protocol()
         context = sample_scaffold(proto, "a;b;c;d;")
@@ -234,7 +234,7 @@ class TemplateUiTests(Ui3TestCase):
         )
 
     def test_sample_scaffold_discovers_required_metadata_and_optional_defaults(self):
-        from ui.services import sample_scaffold, prepare_sample_sheet
+        from ui.services import prepare_sample_sheet, sample_scaffold
 
         payload = {"name": "metadata", "pipeline": [{"map": "samples", "steps": [
             {"software": "echo", "parameter": "{{sample.condition}} {{sample.batch||control}}", "outputs": {"bam": "out"}},
@@ -350,8 +350,17 @@ class TemplateUiTests(Ui3TestCase):
         self.assertContains(page, "for each sample")
         self.assertContains(
             page,
-            "merge -fh {{JobName}}_rep1.bam {{JobName}}_merged.bam {{JobName}}_rep1.bam {{JobName}}_rep2.bam",
+            # The preview shows the example job name in place of {{JobName}}.
+            "merge -fh JOB_rep1.bam JOB_merged.bam JOB_rep1.bam JOB_rep2.bam",
         )
+        self.assertContains(page, "Template editor")
+        self.assertNotContains(page, 'id="protocol-steps"')
+        self.assertNotContains(page, ">Steps</h3>")
+        self.assertNotContains(page, "Add step")
+        plain = self.client.get(reverse("ui3:protocols") + "?select={}".format(self.protocol.id))
+        self.assertContains(plain, 'id="protocol-steps"')
+        self.assertContains(plain, ">Steps</h3>")
+        self.assertContains(plain, "Add step")
         exported = self.client.get(reverse("ui3:protocol_export", args=[proto.id]))
         body = json.loads(exported.content.decode())
         self.assertIn("pipeline", body)
@@ -373,8 +382,23 @@ class TemplateUiTests(Ui3TestCase):
         sheet = json.dumps([{"name": "control", "umi_len": "8"}, {"name": "treated"}])
         before = expand_job(original, "a;b;c;d", sheet)
         after = expand_job(restored, "a;b;c;d", sheet)
-        signature = lambda steps: [(step.software, step.parameter, step.version_check, step.hash) for step in steps]
+        def signature(steps):
+            return [(step.software, step.parameter, step.version_check, step.hash) for step in steps]
         self.assertEqual(signature(after), signature(before))
+
+    def test_public_template_shows_outline_without_step_editor(self):
+        public = ProtocolList.objects.create(
+            name="public-template",
+            user=None,
+            template=normalize_template(_procap()),
+        )
+        self.login()
+        page = self.client.get(reverse("ui3:protocol_detail", args=[public.id]))
+        self.assertContains(page, "Clone it to make your own")
+        self.assertContains(page, "for each sample")
+        self.assertNotContains(page, 'id="protocol-steps"')
+        self.assertNotContains(page, "Add step")
+        self.assertNotContains(page, "Template editor")
 
     def test_protocol_list_and_job_picker_mark_templates(self):
         self._import(_procap())

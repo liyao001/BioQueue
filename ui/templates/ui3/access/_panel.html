@@ -1,0 +1,72 @@
+<div id="access-panel" class="space-y-6">
+  <div class="card bg-base-100 shadow-sm">
+    <div class="px-4 pt-4 pb-2">
+      <h2 class="text-lg font-semibold">People who can use your jobs</h2>
+    </div>
+    {% for grant in outgoing %}
+    <div class="px-4 py-3 border-t border-base-300 flex flex-wrap items-center justify-between gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="font-medium">{{ grant.grantee.username }}</span>
+        {% if grant.allow_read %}
+        <span class="badge badge-success badge-sm">Can read</span>
+        {% else %}
+        <span class="badge badge-ghost badge-sm">Read off</span>
+        {% endif %}
+      </div>
+      <div class="flex flex-wrap gap-1">
+        {% if not grant.allow_read %}
+        <form method="post" action="{% url 'ui3:cross_access_update' grant.id %}"
+              hx-post="{% url 'ui3:cross_access_update' grant.id %}"
+              hx-target="#access-panel"
+              hx-swap="outerHTML">
+          {% csrf_token %}
+          <button class="ui-btn" type="submit" name="allow_read" value="1">Turn read on</button>
+        </form>
+        {% endif %}
+        <form method="post" action="{% url 'ui3:cross_access_delete' grant.id %}"
+              hx-post="{% url 'ui3:cross_access_delete' grant.id %}"
+              hx-target="#access-panel"
+              hx-swap="outerHTML"
+              hx-confirm="Revoke {{ grant.grantee.username|escapejs }}'s access to your jobs?">
+          {% csrf_token %}
+          <button class="ui-btn icon-btn-danger" type="submit">Revoke</button>
+        </form>
+      </div>
+    </div>
+    {% empty %}
+    <p class="px-4 pb-4 opacity-70">No one else can open your jobs yet. Grant access below.</p>
+    {% endfor %}
+  </div>
+
+  <div class="card bg-base-100 shadow-sm overflow-x-auto">
+    <div class="px-4 pt-4">
+      <h2 class="text-lg font-semibold">Shared with you</h2>
+    </div>
+    <table class="table table-sm">
+      <thead>
+        <tr>
+          <th>Account</th>
+          <th>Read</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for grant in incoming %}
+        <tr>
+          <td>{{ grant.user.username }}</td>
+          <td>
+            {% if grant.allow_read %}
+            <span class="badge badge-success badge-sm">Can read</span>
+            {% else %}
+            <span class="badge badge-ghost badge-sm">Read off</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% empty %}
+        <tr>
+          <td colspan="2" class="opacity-70">No other account has shared jobs with you.</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>

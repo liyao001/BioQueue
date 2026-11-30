@@ -4,7 +4,7 @@ A normal BioQueue protocol is a list of commands. That list gets long when the s
 
 The worker still runs an ordered list of commands. When a job starts, BioQueue expands the template for that job's samples and runs the result. Resume, logs, and the step counter use that expanded list.
 
-An ordinary protocol JSON file, one with a `step` list and no `pipeline`, is unchanged. Import a template from the Protocols page with **Import JSON**.
+An ordinary protocol JSON file, one with a `step` list and no `pipeline`, is unchanged. Import a template from the Protocols page with **Import**. A `.json` file is still the template itself. A `.zip` bundle can also carry scripts and assets beside `protocol.json`.
 
 ## The shape of a template
 
@@ -85,7 +85,7 @@ Each sample record starts with these fields:
 }
 ```
 
-The PROcap example goes one step further and keeps the old numbered parameters. `{{UMI_LEN{{index}}||6}}` becomes `{{UMI_LEN1||6}}` for the first sample and `{{UMI_LEN2||6}}` for the second. The Parameters box on the new-job page lists those keys.
+A field can also give each sample its own numbered parameter. `{{UMI_LEN{{index}}||6}}` becomes `{{UMI_LEN1||6}}` for the first sample and `{{UMI_LEN2||6}}` for the second. The Parameters box on the new-job page lists those keys.
 
 You can also give every sample the same parameter and override one sample in the sample sheet, described below.
 
@@ -110,7 +110,7 @@ A block is a named list of commands. Call it from the pipeline instead of pastin
 }
 ```
 
-`outputs` records a filename under a name you choose. The value is the path the command is expected to write. BioQueue does not discover new filenames from the tool. The same explanation is on the protocol page, in **How later steps use an output**.
+`outputs` records a filename under a name you choose. The value is the path the command is expected to write. BioQueue does not discover new filenames from the tool. The same explanation is on the protocol page, in **How a later command uses an output**.
 
 Where the name is stored depends on where the command runs:
 
@@ -189,7 +189,7 @@ Inside the map, and inside blocks called from the map, `{{sample.field}}` is the
 }
 ```
 
-`outputs` on a step outside the map is shared, not stored on a sample. Later steps read it with `{{shared.merged_bam}}`. The PROcap template does this for the merged BAM and for the `multiBamSummary` matrix, then passes those paths into the reporting commands.
+`outputs` on a step outside the map is shared, not stored on a sample. Later steps read it with `{{shared.merged_bam}}`. The **Per sample, then merge** starter on the New Template page does this for the merged BAM, then passes it to the same coverage block the samples use.
 
 `{{sample.field}}` is only valid inside a map. A join step uses `{{samples.field}}` or `{{shared.field}}`.
 
@@ -222,7 +222,7 @@ To point at files from the sample list instead of **Input files**, put `r1` and 
 ]
 ```
 
-Those paths are used as written. Sample names should be unique and safe in a filename: letters, digits, underscores, or hyphens.
+Those paths are used as written. Sample names must be unique and may only use letters, digits, `.`, `_`, and `-`, because they become part of file names and command arguments. A job whose sample names break these rules is refused.
 
 On a job card, **Samples** edits the same list later. The expanded step count follows the current inputs and sample list.
 
@@ -230,9 +230,27 @@ On a job card, **Samples** edits the same list later. The expanded step count fo
 
 Open **New Template** from the Protocols page or the Protocol menu.
 
-The page starts from a small sample-aware draft: one reusable block and a pipeline map that calls it once per sample. **Pipeline** is above **Reusable blocks**. Edit samples, commands, calls, and the sample map in the form. Sample fields, outputs, and block arguments are name/value rows. **How later steps use an output** explains how a filename recorded on one command is read later. **Advanced JSON** remains available for hand edits. Nothing is stored until **Create protocol**.
+**Start from** offers a few starters. Each one fills the editor and saves as it is; replace its commands with yours.
 
-You can still create a template by importing a JSON file with a `pipeline` key, or by editing an existing template after import.
+| Starter | What it shows |
+| --- | --- |
+| One command per sample | The smallest template: one command inside **For each sample** |
+| Quality check, then one report | A per-sample command, then a command that runs once over every sample |
+| Paired-end trim and align | Two files per sample, and output names passed from one command to the next |
+| Per sample, then merge | `{{samples.bam}}` and `{{shared.merged_bam}}`, and a reusable block called per sample and again for the merged file |
+
+The default starter is **One command per sample**. Its command is under **Pipeline**, inside **For each sample**. **Add command for each sample** adds another per-sample command. **Add command (runs once)** adds a command that runs a single time; place one that needs every sample after **For each sample**. **Add block call** appears once a reusable block exists. Sample fields, outputs, and block arguments are name/value rows. **How a later command uses an output** explains how a filename recorded on one command is read later. **Advanced JSON** remains available for hand edits. Nothing is stored until **Create protocol**. A block name typed in the form is kept at that point. **Rename block** updates calls to the new name immediately.
+
+You can also create a template by importing a JSON file with a `pipeline` key, or by editing an existing template after import.
+
+### Make a template from an existing protocol
+
+Select a step protocol and choose **Make template**. This creates a new template protocol; the original and its jobs are unchanged.
+
+- **Run for each sample** puts every command inside **For each sample**. `{{InputFile:1}}` becomes `{{sample.r1}}`, `{{InputFile}}` becomes `{{sample.files}}`, and `{{JobName}}` becomes `{{sample.prefix}}`, so each sample writes its own files. Files per sample follows the highest `{{InputFile:N}}` the commands use.
+- **Run once, unchanged** copies the commands as they are. Add **For each sample** afterwards for the commands that repeat.
+
+Placeholders that name an earlier step by position, such as `{{LastOutput}}`, are copied but flagged: a template runs every sample's commands in one list, so the previous step may belong to another sample. Record an output name on the earlier command and read it with `{{sample.name_you_chose}}` instead.
 
 ## Edit a template in the browser
 
@@ -240,11 +258,22 @@ On the Protocols page, select a template protocol.
 
 - **Expanded preview** is at the top of the editor and follows the unsaved draft. Change **Preview sample count** to redraw it. That number is not saved.
 - **Sample grouping and fields** edits files per sample (`samples.group`), the default name, and extra fields.
-- **Pipeline**, then **Reusable blocks**, edit commands, calls, and the sample map. Add, remove, and the arrow buttons change the draft. Adding a command, block call, sample map, or block scrolls to the new entry. Removing an entry or a block asks first. A block can be removed only after its calls are gone.
+- **Pipeline**, then **Reusable blocks**, edit commands, calls, and the for-each-sample entry. Add, remove, and the arrow buttons change the draft. Adding a command, block call, or for-each-sample entry scrolls to the new entry. Removing an entry or a block asks first. A block can be removed only after its calls are gone. A block name typed in its name box is kept when you save.
 - Collapsed commands show a short parameter or argument line, so two steps with the same software name can be told apart.
 - **Advanced JSON** edits the same draft as text. **Back to forms** applies it. **Format JSON** pretty-prints it.
 
-Nothing is stored until **Save protocol**. Invalid JSON, a missing software name, a missing block, a `{{sample…}}` placeholder outside the map, a placeholder one edit away from a declared name, or an unknown environment name cannot be saved. A name with no near match, such as `{{sample.condition}}`, can still be required metadata on the job. Leaving the page with unsaved draft changes asks before the draft is discarded. The running-job count in the header does not.
+Nothing is stored until **Save protocol**. Saving expands the draft with example samples, the same way the preview does, so a template that could never run is refused. These are refused:
+
+- invalid JSON, a command with no software, a call with no block or an unknown block
+- a `{{sample…}}` placeholder outside **For each sample**
+- a command that reads an output before the command that writes it, such as a merge placed above **For each sample**
+- a placeholder one edit away from a declared name, including two swapped letters (`{{samples.bma}}` when the output is `bam`)
+- a block argument the block never reads (the message suggests a close match), or a call that leaves out an argument another call passes
+- an unknown environment name
+
+Each message names the entry, such as `Pipeline › for each sample (entry 1) › command 2 (bwa)`, and the editor opens that entry and marks it.
+
+A name with no near match, such as `{{sample.condition}}`, can still be required metadata on the job. The preview shows it as `<condition>`, and shows `{{InputFile:N}}` and `{{JobName}}` as example file names (`sample1.fq.gz`, or `sample1_R1.fq.gz` and `sample1_R2.fq.gz` for paired files) and the job name `JOB`. Leaving the page with unsaved draft changes asks before the draft is discarded. The running-job count in the header does not.
 
 ## What the worker runs
 

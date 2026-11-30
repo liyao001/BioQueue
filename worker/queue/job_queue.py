@@ -10,38 +10,37 @@ import time
 
 import numpy as np
 import psutil
-from django.db.models import Q
 from django.db import close_old_connections
+from django.db.models import Q
 from django.utils import timezone
+
 from QueueDB.models import (
+    _JS_FINISHED,
+    _JS_INTERRUPTED,
+    _JS_RESOURCELOCK,
+    _JS_RUNNING,
+    _JS_WAITING,
+    _JS_WRONG,
     Job,
     Reference,
     Slave,
     Training,
-    _JS_WAITING,
-    _JS_RESOURCELOCK,
-    _JS_RUNNING,
-    _JS_FINISHED,
-    _JS_WRONG,
-    _JS_INTERRUPTED,
 )
 from QueueDB.notifications import notify_job
-
-from worker import bases
-from worker import cluster_support
+from worker import bases, cluster_support
 from worker._bootstrap import PACKAGE_DIR
 from worker.queue.checkpoints import CheckPoints
-from worker.queue.process_runner import ProcessRunner
 from worker.queue.cluster_request import build_cluster_request, resolve_cluster_type
-from worker.queue.protocol import Protocol
-from worker.queue.task import Task
-from worker.queue.input_check import bind_input_dependencies, missing_local_inputs
 from worker.queue.constants import (
     DEPENDENCY_WAIT_INTERVAL,
     PREDICT_BASE,
     PREDICT_LINEAR,
     STEP_USER_INTERRUPTED,
 )
+from worker.queue.input_check import bind_input_dependencies, missing_local_inputs
+from worker.queue.process_runner import ProcessRunner
+from worker.queue.protocol import Protocol
+from worker.queue.task import Task
 from worker.step import _Step
 
 logger = logging.getLogger("BioQueue")
@@ -162,7 +161,7 @@ def format_runner_list():
     return "\n".join(lines)
 
 
-class JobQueue(object):
+class JobQueue:
     def __init__(self, max_job, cpu_pool, memory_pool, disk_pool, work_dir, settings, n_retries=3, slave=None, schedule=None, predict=None):
         self._cpu_pool = cpu_pool
         self._memory_pool = memory_pool
@@ -170,9 +169,9 @@ class JobQueue(object):
         self._workspace_root = work_dir
         self._max_concurrent_jobs = int(max_job) if max_job != "" else 0
         self._running_step_keys = set()
-        self._job_resources = dict()
+        self._job_resources = {}
         self._active_step_count = 0
-        self._queued_jobs = dict()
+        self._queued_jobs = {}
         self._lock = threading.RLock()
         self._is_queue_locked = 0
         self._failed_tasks = []
@@ -183,7 +182,7 @@ class JobQueue(object):
         self._settings = self._with_predict_mode(settings)
         self._n_retries = 1
         self.n_retries = n_retries
-        super(JobQueue, self).__init__()
+        super().__init__()
 
     def dequeue(self, job, is_error=0):
         """
@@ -233,6 +232,8 @@ class JobQueue(object):
                 outcome,
                 mail_settings=(self._settings or {}).get("mail"),
             )
+        self._publish_array_child(job.db_obj)
+        self._sync_array_parent(job.db_obj)
 
     def enqueue(self, job):
         """
@@ -347,6 +348,7 @@ class JobQueue(object):
                     )
                     j.status = _JS_WAITING
                     j.save()
+                    self._sync_array_parent(j)
                     continue
                 logger.warning(
                     "The status of job %s (%s) is %s, now BioQueue marks it as failed.",
@@ -357,6 +359,7 @@ class JobQueue(object):
                 j.status = _JS_WRONG
                 j.save()
                 notify_job(j, "failed", mail_settings=(self._settings or {}).get("mail"))
+                self._sync_array_parent(j)
         except Exception as e:
             logger.exception(e)
 
@@ -710,6 +713,45 @@ class JobQueue(object):
             on_failure()
         return False
 
+    def settle_array_parents(self):
+        """Close array parents whose children have all stopped, and publish outputs."""
+        try:
+            from QueueDB.array_job import settle_finished_arrays
+
+            settle_finished_arrays(mail_settings=(self._settings or {}).get("mail"))
+        except Exception:
+            logger.exception("Failed to settle finished array parents")
+
+    def _publish_array_child(self, job):
+        """Move a finished array child's outputs under the parent. Never raises."""
+        job_id = getattr(job, "id", None) if job is not None else None
+        if isinstance(job_id, bool) or not isinstance(job_id, int):
+            return
+        try:
+            from QueueDB.array_job import publish_child_outputs
+
+            publish_child_outputs(job)
+        except Exception:
+            logger.exception(
+                "Failed to publish array outputs for job %s",
+                getattr(job, "id", None),
+            )
+
+    def _sync_array_parent(self, job):
+        """Fold a BioQueue array child's status onto its parent. Never raises."""
+        parent_id = getattr(job, "parent_job_id", None) if job is not None else None
+        if isinstance(parent_id, bool) or not isinstance(parent_id, int):
+            return
+        try:
+            from QueueDB.array_job import sync_array_parent
+
+            sync_array_parent(job, mail_settings=(self._settings or {}).get("mail"))
+        except Exception:
+            logger.exception(
+                "Failed to update array parent for job %s",
+                getattr(job, "id", None),
+            )
+
     def _job_stop_requested(self, job_id):
         try:
             row = Job.objects.filter(id=job_id).values_list("ter", "status").first()
@@ -851,6 +893,7 @@ class JobQueue(object):
                     job.status = _JS_RUNNING
                     self.enqueue(t_job)
                     notify_job(job, "started", mail_settings=(self._settings or {}).get("mail"))
+                    self._sync_array_parent(job)
                 except Exception as exc:
                     from QueueDB.protocol_template import ProtocolTemplateError
 
@@ -861,12 +904,14 @@ class JobQueue(object):
                             notify_job(job, "failed", mail_settings=(self._settings or {}).get("mail"))
                         except Exception:
                             logger.exception("Failed to mark job %s failed after template error", job.id)
+                        self._sync_array_parent(job)
                         continue
                     logger.exception("Failed to enqueue claimed job %s; returning it to WAITING", job.id)
                     try:
                         Job.objects.filter(id=job.id, status=_JS_RUNNING).update(status=_JS_WAITING)
                     except Exception:
                         logger.exception("Failed to unclaim job %s", job.id)
+                    self._sync_array_parent(job)
 
     def query_job_status(self, job_id):
         for _ in range(self.n_retries):
@@ -1253,7 +1298,7 @@ class JobQueue(object):
                 return
 
             if not os.path.exists(job_obj.run_folder):
-                raise IOError("Cannot write content to {dest}".format(dest=job_obj.run_folder))
+                raise OSError("Cannot write content to {dest}".format(dest=job_obj.run_folder))
 
             log_file = os.path.join(self._settings["env"]["log"], "{job_id}.log".format(job_id=job_obj.job_id))
             errlog_file = os.path.join(self._settings["env"]["log"], "{job_id}.err".format(job_id=job_obj.job_id))
@@ -1291,6 +1336,7 @@ class JobQueue(object):
                         update_time=timezone.now(),
                     )
                     if not owned:
+                        self._sync_array_parent(job_obj.db_obj)
                         self._update_resource_pool(step_obj.resources)
                         with self._lock:
                             self.remove_resources(current_job_id)
@@ -1302,6 +1348,7 @@ class JobQueue(object):
                         return
                     job_obj.db_obj.status = _JS_RUNNING
                     job_obj.db_obj.resume = job_obj.resume
+                    self._sync_array_parent(job_obj.db_obj)
                 else:
                     job_obj.db_obj.status = _JS_RUNNING
                     job_obj.db_obj.resume = job_obj.resume

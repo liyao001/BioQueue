@@ -1,4 +1,5 @@
 """Cluster extras, Slurm script rendering, and GPU/array request merging."""
+import base64
 import os
 import tempfile
 import threading
@@ -17,7 +18,8 @@ from worker.tests.harness import setup_django
 _DJANGO_OK, _DJANGO_ERR = setup_django()
 
 if _DJANGO_OK:
-    from worker.cluster_support import _with_extras, main as cluster_main
+    from worker.cluster_support import _with_extras
+    from worker.cluster_support import main as cluster_main
     from worker.queue.task import Task
 else:
     _with_extras = None  # type: ignore
@@ -85,6 +87,29 @@ class ClusterRequestTests(unittest.TestCase):
         )
         extras = build_cluster_request(job, SimpleNamespace(gpu_step=False), {}, 1, "", "", "", "")["extras"]
         self.assertEqual(extras["sbatch_cli"], "--array=0-3 --nice=10")
+
+    def test_bioqueue_child_index_is_not_a_cluster_array(self):
+        child = SimpleNamespace(
+            user_options={},
+            db_obj=SimpleNamespace(array_setting="4", is_gpu_job=0, slave=None, parent_job_id=9),
+        )
+        extras = build_cluster_request(child, SimpleNamespace(gpu_step=False), {}, 1, "", "", "", "")["extras"]
+        self.assertEqual(extras["array"], "")
+        self.assertEqual(extras["sbatch_cli"], "")
+
+        ranged = SimpleNamespace(
+            user_options={},
+            db_obj=SimpleNamespace(array_setting="0-7", is_gpu_job=0, slave=None, parent_job_id=9),
+        )
+        extras = build_cluster_request(ranged, SimpleNamespace(gpu_step=False), {}, 1, "", "", "", "")["extras"]
+        self.assertEqual(extras["array"], "0-7")
+
+        plain = SimpleNamespace(
+            user_options={},
+            db_obj=SimpleNamespace(array_setting="4", is_gpu_job=0, slave=None, parent_job_id=None),
+        )
+        extras = build_cluster_request(plain, SimpleNamespace(gpu_step=False), {}, 1, "", "", "", "")["extras"]
+        self.assertEqual(extras["array"], "4")
 
     def test_remote_from_slave(self):
         slave = SimpleNamespace(
@@ -270,6 +295,128 @@ class SlurmRenderTests(unittest.TestCase):
         self.assertTrue(any("sbatch" in str(part) for part in ssh_sbatch))
         self.assertIn("ControlMaster=auto", ssh_mkdir)
         self.assertIn("ControlMaster=auto", scp)
+
+    def _protocol_scripts(self, protocol_id):
+        from QueueDB.protocol_bundle import delete_bundle, files_root, write_file
+
+        write_file(protocol_id, "scripts", "run_cgap.sh", b"#!/bin/bash\necho cgap\n")
+        write_file(protocol_id, "scripts", "run_cgap_cnn.py", b"print(1)\n")
+        write_file(protocol_id, "scripts", "run_cgap_hmm.R", b"1\n")
+        self.addCleanup(lambda: delete_bundle(protocol_id))
+        script = os.path.join(files_root(), str(protocol_id), "scripts", "run_cgap.sh")
+        return script
+
+    def test_local_submit_embeds_protocol_scripts(self):
+        if not _DJANGO_OK:
+            self.skipTest("worker django deps unavailable: %s" % _DJANGO_ERR)
+        script = self._protocol_scripts(463)
+        workspace = tempfile.mkdtemp(prefix="bq-slurm-")
+        extras = {"body": "bash %s --plus /data/plus.bw\n" % script}
+        with patch.object(Slurm, "_run", return_value=(0, "Submitted batch job 77")):
+            cluster_id = Slurm.submit_job("bash", 12, 0, workspace=workspace, extras=extras)
+        self.assertEqual(str(cluster_id), "77")
+        with open(os.path.join(workspace, "12-0.sbatch")) as handle:
+            rendered = handle.read()
+        self.assertNotIn(script, rendered)
+        self.assertIn("bash $BQ_PROTOCOL_463_scripts/run_cgap.sh --plus /data/plus.bw", rendered)
+        self.assertIn('base64 -d > "$BQ_PROTOCOL_463_scripts/run_cgap_cnn.py"', rendered)
+        self.assertIn('base64 -d > "$BQ_PROTOCOL_463_scripts/run_cgap_hmm.R"', rendered)
+        self.assertIn(base64.b64encode(b"print(1)\n").decode("ascii"), rendered)
+
+    def test_remote_submit_embeds_protocol_scripts(self):
+        if not _DJANGO_OK:
+            self.skipTest("worker django deps unavailable: %s" % _DJANGO_ERR)
+        script = self._protocol_scripts(465)
+        workspace = tempfile.mkdtemp(prefix="bq-slurm-")
+        extras = {
+            "remote": {"host": "hpc", "user": "bob", "scripts_dir": "/tmp/scripts"},
+            "body": 'bash "%s" --plus /data/plus.bw\n' % script,
+        }
+
+        def fake_run(argv, timeout=60, cwd=None, retries=3):
+            if argv and argv[0] == "ssh" and "sbatch" in str(argv[-1]):
+                return 0, "Submitted batch job 78"
+            return 0, ""
+
+        with patch.object(Slurm, "_run", side_effect=fake_run):
+            cluster_id = Slurm.submit_job("bash", 14, 0, workspace=workspace, extras=extras)
+        self.assertEqual(str(cluster_id), "78")
+        with open(os.path.join(workspace, "14-0.sbatch")) as handle:
+            rendered = handle.read()
+        self.assertNotIn(script, rendered)
+        self.assertIn('bash "$BQ_PROTOCOL_465_scripts/run_cgap.sh"', rendered)
+        self.assertIn("/data/plus.bw", rendered)
+
+    def test_bundle_path_after_a_flag_keeps_the_flag(self):
+        if not _DJANGO_OK:
+            self.skipTest("worker django deps unavailable: %s" % _DJANGO_ERR)
+        script = self._protocol_scripts(467)
+        workspace = tempfile.mkdtemp(prefix="bq-slurm-")
+        extras = {"body": "Rscript --file=%s -I%s\n" % (script, os.path.dirname(script))}
+        with patch.object(Slurm, "_run", return_value=(0, "Submitted batch job 79")):
+            Slurm.submit_job("Rscript", 15, 0, workspace=workspace, extras=extras)
+        with open(os.path.join(workspace, "15-0.sbatch")) as handle:
+            rendered = handle.read()
+        self.assertIn(
+            "Rscript --file=$BQ_PROTOCOL_467_scripts/run_cgap.sh -I$BQ_PROTOCOL_467_scripts",
+            rendered,
+        )
+
+    def test_large_local_bundle_is_not_embedded(self):
+        if not _DJANGO_OK:
+            self.skipTest("worker django deps unavailable: %s" % _DJANGO_ERR)
+        script = self._protocol_scripts(468)
+        workspace = tempfile.mkdtemp(prefix="bq-slurm-")
+        extras = {"body": "bash %s\n" % script}
+        with patch.object(Slurm, "MAX_EMBED_BYTES", 1), patch.object(
+            Slurm, "_run", return_value=(0, "Submitted batch job 80")
+        ):
+            cluster_id = Slurm.submit_job("bash", 16, 0, workspace=workspace, extras=extras)
+        self.assertEqual(str(cluster_id), "80")
+        with open(os.path.join(workspace, "16-0.sbatch")) as handle:
+            rendered = handle.read()
+        self.assertIn("bash %s" % script, rendered)
+        self.assertNotIn("base64 -d", rendered)
+
+    def test_large_remote_bundle_is_staged_by_rsync(self):
+        if not _DJANGO_OK:
+            self.skipTest("worker django deps unavailable: %s" % _DJANGO_ERR)
+        script = self._protocol_scripts(469)
+        workspace = tempfile.mkdtemp(prefix="bq-slurm-")
+        extras = {
+            "remote": {"host": "hpc", "user": "bob", "scripts_dir": "/tmp/scripts"},
+            "body": "bash %s\n" % script,
+        }
+        calls = []
+
+        def fake_run(argv, timeout=60, cwd=None, retries=3):
+            calls.append(argv)
+            if argv and argv[0] == "ssh" and "sbatch" in str(argv[-1]):
+                return 0, "Submitted batch job 81"
+            return 0, ""
+
+        with patch.object(Slurm, "MAX_EMBED_BYTES", 1), patch.object(Slurm, "_run", side_effect=fake_run):
+            cluster_id = Slurm.submit_job("bash", 17, 0, workspace=workspace, extras=extras)
+        self.assertEqual(str(cluster_id), "81")
+        with open(os.path.join(workspace, "17-0.sbatch")) as handle:
+            rendered = handle.read()
+        self.assertNotIn("base64 -d", rendered)
+        self.assertIn("BQ_PROTOCOL_469_scripts=/tmp/scripts/protocol_files/469/scripts", rendered)
+        self.assertIn("bash $BQ_PROTOCOL_469_scripts/run_cgap.sh", rendered)
+        rsyncs = [argv for argv in calls if argv and argv[0] == "rsync"]
+        self.assertTrue(
+            any(str(argv[-1]).endswith(":/tmp/scripts/protocol_files/469/scripts/") for argv in rsyncs)
+        )
+
+    def test_submit_fails_when_protocol_scripts_are_missing(self):
+        workspace = tempfile.mkdtemp(prefix="bq-slurm-")
+        extras = {
+            "body": "bash /home/exouser/BioQueue/protocol_files/999991/scripts/run_cgap.sh\n"
+        }
+        with patch.object(Slurm, "_run", return_value=(0, "Submitted batch job 1")) as run:
+            cluster_id = Slurm.submit_job("bash", 13, 0, workspace=workspace, extras=extras)
+        self.assertEqual(cluster_id, 0)
+        run.assert_not_called()
 
     def test_ssh_scp_and_rsync_share_one_control_socket(self):
         remote = {"host": "hpc", "user": "bob", "key": "/tmp/key"}
@@ -791,7 +938,7 @@ class SlurmStatusAndFetchTests(unittest.TestCase):
         remote = {"host": "done-hpc", "user": "bob"}
 
         def fake_states(job_ids, extras):
-            return {jid: 0 for jid in job_ids}
+            return dict.fromkeys(job_ids, 0)
 
         with patch.object(Slurm, "_query_job_states", side_effect=fake_states):
             self.assertEqual(
@@ -935,8 +1082,208 @@ class SlurmStatusAndFetchTests(unittest.TestCase):
         self.assertEqual(len(rsync_calls), 2)
         self.assertTrue(any("/work/9_0/" in str(part) for part in rsync_calls[0]))
         self.assertTrue(any("/work/9_1/" in str(part) for part in rsync_calls[1]))
-        self.assertEqual(os.path.basename(rsync_calls[0][-1].rstrip(os.sep)), "9_0")
-        self.assertEqual(os.path.basename(rsync_calls[1][-1].rstrip(os.sep)), "9_1")
+        # Each task lands in a scratch folder inside the job folder first.
+        for call in rsync_calls:
+            self.assertTrue(call[-1].startswith(os.path.join(dest, ".bq-task-")))
+        self.assertEqual([name for name in os.listdir(dest) if name.startswith(".bq-task-")], [])
+
+    def test_parse_array_task_states_ignores_steps_and_bare_id(self):
+        states = Slurm.parse_array_task_states(
+            "\n".join(
+                [
+                    "241895|RUNNING",
+                    "241895_1.batch|FAILED",
+                    "241895_1|COMPLETED",
+                    "241895_2|RUNNING",
+                    "241895_3|CANCELLED by 9",
+                ]
+            ),
+            "241895",
+        )
+        self.assertEqual(
+            states,
+            {
+                "241895_1": "COMPLETED",
+                "241895_2": "RUNNING",
+                "241895_3": "CANCELLED",
+            },
+        )
+
+    def test_array_tasks_that_write_the_same_name_keep_both_files(self):
+        dest = tempfile.mkdtemp(prefix="bq-fetch-clash-")
+
+        def fake_run(argv, timeout=60, cwd=None, retries=3):
+            joined = " ".join(str(p) for p in argv)
+            if argv and argv[0] == "rsync":
+                source, target = str(argv[-2]), str(argv[-1])
+                task = source.rstrip("/").rsplit("/", 1)[-1]
+                os.makedirs(os.path.join(target, "sample_" + task), exist_ok=True)
+                with open(os.path.join(target, "counts.tsv"), "w") as handle:
+                    handle.write(task)
+                with open(os.path.join(target, "sample_" + task, "x.bam"), "w") as handle:
+                    handle.write(task)
+                return (0, "")
+            if "nullglob" in joined and "/work" in joined:
+                return (0, "/work/9_0\n/work/9_1\n")
+            return (0, "")
+
+        with patch.object(Slurm, "_run", side_effect=fake_run):
+            ok = Slurm.fetch_results(
+                9,
+                extras={"remote": {"host": "h", "result_root": "/work"}, "fetch_dest": dest},
+            )
+        self.assertTrue(ok)
+        with open(os.path.join(dest, "counts.tsv")) as handle:
+            self.assertEqual(handle.read(), "9_0")
+        with open(os.path.join(dest, "9_1", "counts.tsv")) as handle:
+            self.assertEqual(handle.read(), "9_1")
+        self.assertTrue(os.path.isfile(os.path.join(dest, "sample_9_0", "x.bam")))
+        self.assertTrue(os.path.isfile(os.path.join(dest, "sample_9_1", "x.bam")))
+        self.assertEqual([name for name in os.listdir(dest) if name.startswith(".bq-task-")], [])
+
+    def test_finished_array_task_is_copied_while_siblings_run(self):
+        dest = tempfile.mkdtemp(prefix="bq-fetch-live-")
+        extras = {
+            "array": "1-2",
+            "remote": {"host": "h", "user": "u", "result_root": "/work"},
+            "fetch_dest": dest,
+        }
+        phase = {"text": "241895_1|COMPLETED\n241895_2|RUNNING\n"}
+        rsyncs = []
+
+        def fake_run(argv, timeout=60, cwd=None, retries=3):
+            joined = " ".join(str(p) for p in argv)
+            if argv and argv[0] == "rsync":
+                rsyncs.append(argv)
+                return (0, "")
+            if "squeue" in joined or "sacct" in joined:
+                return (0, phase["text"])
+            return (0, "")
+
+        with patch.object(Slurm, "_run", side_effect=fake_run):
+            self.assertTrue(Slurm.fetch_finished_tasks("241895", extras))
+            self.assertTrue(Slurm.fetch_finished_tasks("241895", extras))
+            phase["text"] = "241895_1|COMPLETED\n241895_2|COMPLETED\n"
+            self.assertTrue(Slurm.fetch_finished_tasks("241895", extras))
+        self.assertEqual(len(rsyncs), 2)
+        self.assertTrue(any("/work/241895_1/" in str(part) for part in rsyncs[0]))
+        self.assertFalse(any("/work/241895_2/" in str(part) for part in rsyncs[0]))
+        self.assertTrue(any("/work/241895_2/" in str(part) for part in rsyncs[1]))
+        self.assertTrue(rsyncs[0][-1].startswith(os.path.join(dest, ".bq-task-")))
+        self.assertEqual(extras["_fetched_array_tasks"], {"241895_1", "241895_2"})
+
+    def test_task_that_left_the_queue_is_copied_from_sacct(self):
+        dest = tempfile.mkdtemp(prefix="bq-fetch-sacct-")
+        extras = {
+            "array": "1-2",
+            "remote": {"host": "h", "result_root": "/work"},
+            "fetch_dest": dest,
+        }
+        rsyncs = []
+
+        def fake_run(argv, timeout=60, cwd=None, retries=3):
+            joined = " ".join(str(p) for p in argv)
+            if argv and argv[0] == "rsync":
+                rsyncs.append(argv)
+                return (0, "")
+            if "squeue" in joined:
+                return (0, "241895_2|RUNNING\n")
+            if "sacct" in joined:
+                return (0, "241895_1|COMPLETED\n241895_2|RUNNING\n")
+            return (0, "")
+
+        with patch.object(Slurm, "_run", side_effect=fake_run):
+            Slurm.fetch_finished_tasks("241895", extras)
+        self.assertEqual(len(rsyncs), 1)
+        self.assertTrue(any("/work/241895_1/" in str(part) for part in rsyncs[0]))
+
+    def test_live_squeue_state_beats_stale_sacct(self):
+        dest = tempfile.mkdtemp(prefix="bq-fetch-stale-")
+        extras = {
+            "array": "1-2",
+            "remote": {"host": "h", "result_root": "/work"},
+            "fetch_dest": dest,
+        }
+        rsyncs = []
+
+        def fake_run(argv, timeout=60, cwd=None, retries=3):
+            joined = " ".join(str(p) for p in argv)
+            if argv and argv[0] == "rsync":
+                rsyncs.append(argv)
+                return (0, "")
+            if "squeue" in joined:
+                return (0, "241895_1|RUNNING\n")
+            if "sacct" in joined:
+                return (0, "241895_1|COMPLETED\n")
+            return (0, "")
+
+        with patch.object(Slurm, "_run", side_effect=fake_run):
+            Slurm.fetch_finished_tasks("241895", extras)
+        self.assertEqual(rsyncs, [])
+
+    def test_squeue_failure_does_not_copy_from_sacct_alone(self):
+        dest = tempfile.mkdtemp(prefix="bq-fetch-nosqueue-")
+        extras = {
+            "sbatch_cli": "--array=1-2",
+            "remote": {"host": "h", "result_root": "/work"},
+            "fetch_dest": dest,
+        }
+        rsyncs = []
+
+        def fake_run(argv, timeout=60, cwd=None, retries=3):
+            joined = " ".join(str(p) for p in argv)
+            if argv and argv[0] == "rsync":
+                rsyncs.append(argv)
+                return (0, "")
+            if "squeue" in joined:
+                return (255, "ssh: connect failed")
+            if "sacct" in joined:
+                return (0, "241895_1|COMPLETED\n")
+            return (0, "")
+
+        with patch.object(Slurm, "_run", side_effect=fake_run):
+            Slurm.fetch_finished_tasks("241895", extras)
+        self.assertEqual(rsyncs, [])
+
+    def test_missing_finished_task_dir_is_retried(self):
+        dest = tempfile.mkdtemp(prefix="bq-fetch-missing-")
+        extras = {
+            "array": "1",
+            "remote": {"host": "h", "result_root": "/work"},
+            "fetch_dest": dest,
+        }
+        attempts = {"n": 0}
+
+        def fake_run(argv, timeout=60, cwd=None, retries=3):
+            joined = " ".join(str(p) for p in argv)
+            if argv and argv[0] == "rsync":
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    return (1, "No such file or directory")
+                return (0, "")
+            if "squeue" in joined or "sacct" in joined:
+                return (0, "9_1|COMPLETED\n")
+            return (0, "")
+
+        with patch.object(Slurm, "_run", side_effect=fake_run):
+            Slurm.fetch_finished_tasks("9", extras)
+            self.assertNotIn("9_1", extras.get("_fetched_array_tasks", ()))
+            Slurm.fetch_finished_tasks("9", extras)
+            Slurm.fetch_finished_tasks("9", extras)
+        self.assertEqual(attempts["n"], 2)
+        self.assertIn("9_1", extras["_fetched_array_tasks"])
+
+    def test_non_array_fetch_does_not_query_tasks(self):
+        dest = tempfile.mkdtemp(prefix="bq-fetch-not-array-")
+        with patch.object(Slurm, "_run") as run:
+            Slurm.fetch_finished_tasks(
+                "9",
+                extras={
+                    "remote": {"host": "h", "result_root": "/work"},
+                    "fetch_dest": dest,
+                },
+            )
+        run.assert_not_called()
 
     def test_failed_array_task_copy_is_not_hidden(self):
         dest = tempfile.mkdtemp(prefix="bq-fetch-array-fail-")
@@ -1466,3 +1813,62 @@ class ClusterSupportHardeningTests(unittest.TestCase):
             )
         self.assertEqual(rc, 0)
         slept.assert_called_once_with(30)
+
+    def test_running_array_copies_finished_tasks_before_the_final_fetch(self):
+        calls = {"n": 0}
+        order = []
+
+        def query(*_args, extras=None):
+            calls["n"] += 1
+            return 0 if calls["n"] > 1 else 1
+
+        fake_model = SimpleNamespace(
+            submit_job=lambda *_a, extras=None: "12",
+            query_job_status=query,
+            fetch_finished_tasks=lambda *_a, extras=None: order.append("partial"),
+            fetch_results=lambda *_a, extras=None: order.append("final") or True,
+            cancel_job=lambda *_a, extras=None: 1,
+        )
+        workspace = tempfile.mkdtemp(prefix="bq-partial-fetch-")
+        with patch("worker.cluster_support.dispatch", return_value=fake_model), patch(
+            "worker.cluster_support._sync_job_status", return_value=True
+        ), patch("worker.cluster_support.if_terminate", return_value=False):
+            rc = cluster_main(
+                "Slurm",
+                "echo hi",
+                4,
+                0,
+                1,
+                "1G",
+                "1G",
+                "q",
+                workspace,
+                os.path.join(workspace, "job.log"),
+                extras={"body": "echo hi", "array": "1-2"},
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(order, ["partial", "final"])
+
+
+class IfTerminateTests(unittest.TestCase):
+    def test_missing_job_row_is_a_stop(self):
+        if not _DJANGO_OK:
+            self.skipTest(_DJANGO_ERR)
+        from QueueDB.models import Job
+        from worker.cluster_support import if_terminate
+
+        with patch("worker.cluster_support.Job") as job_model:
+            job_model.DoesNotExist = Job.DoesNotExist
+            job_model.objects.get.side_effect = Job.DoesNotExist
+            self.assertTrue(if_terminate(9))
+
+    def test_database_error_does_not_cancel_cluster_work(self):
+        if not _DJANGO_OK:
+            self.skipTest(_DJANGO_ERR)
+        from QueueDB.models import Job
+        from worker.cluster_support import if_terminate
+
+        with patch("worker.cluster_support.Job") as job_model:
+            job_model.DoesNotExist = Job.DoesNotExist
+            job_model.objects.get.side_effect = RuntimeError("db down")
+            self.assertFalse(if_terminate(9))
