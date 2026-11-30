@@ -105,6 +105,7 @@ def _template_create_context(request, document, form=None, error=None, mode="vis
         "form": form or {},
         "token_list": services.autocomplete_tokens(request.user),
         "selected": None,
+        "starters": services.template_starters(),
     }
     ctx.update(services.template_editor_context(
         document, environments, mode, preview_samples=_preview_count(request),
@@ -213,11 +214,11 @@ def protocol_create(request):
 @require_http_methods(["GET", "POST"])
 def protocol_template_create(request):
     if request.method == "GET":
-        return render(
-            request,
-            "ui3/protocols/new_template.html",
-            _template_create_context(request, services.blank_template_document()),
-        )
+        starter = (request.GET.get("example") or "blank").strip()
+        document, description = services.template_starter(starter)
+        ctx = _template_create_context(request, document, form={"description": description})
+        ctx["starter"] = starter
+        return render(request, "ui3/protocols/new_template.html", ctx)
     raw = request.POST.get("template") or ""
     name = (request.POST.get("name") or "").strip()
     document = None
@@ -278,6 +279,7 @@ def protocol_update(request, pk):
     if "description" in request.POST:
         proto.description = request.POST.get("description") or None
     if "template" in request.POST:
+        document = None
         try:
             incoming = request.POST.get("template") or ""
             document = services.apply_posted_block_names(services.read_template_form(request.POST), request.POST)
@@ -290,7 +292,7 @@ def protocol_update(request, pk):
             return HttpResponseBadRequest("Template is not valid JSON.")
         except services.ProtocolTemplateError as exc:
             if is_htmx(request):
-                return htmx_error(str(exc))
+                return _template_save_error(request, proto, document, str(exc))
             return HttpResponseBadRequest(str(exc))
         except (ValueError, TypeError, KeyError, IndexError) as exc:
             return htmx_error("Invalid template field: {}".format(exc)) if is_htmx(request) else HttpResponseBadRequest("Invalid template field.")
@@ -304,6 +306,31 @@ def protocol_update(request, pk):
         return with_toast(response, "Protocol updated.")
     messages.success(request, "Protocol updated.")
     return redirect("ui3:protocols")
+
+
+def _template_save_error(request, proto, document, message):
+    """Toast the error and redraw the editor so the failing entry is marked.
+
+    The draft is kept as posted. The redraw runs the same expansion check, so
+    the entry named in the message opens with the message beside it.
+    """
+    response = htmx_error(message)
+    if not isinstance(document, dict):
+        return response
+    try:
+        context = services.template_editor_context(
+            document, services.visible_environments(request.user),
+            "json" if request.POST.get("template_mode") == "json" else "visual",
+            preview_samples=_preview_count(request),
+        )
+    except (services.ProtocolTemplateError, ValueError, TypeError, KeyError, IndexError):
+        return response
+    context.update(_editor_chrome(proto))
+    context["selected"] = proto
+    editor = render(request, "ui3/protocols/_template_editor.html", context).content.decode("utf-8")
+    oob = editor.replace('<div id="template-editor"', '<div id="template-editor" hx-swap-oob="outerHTML"', 1)
+    response.content = response.content + oob.encode("utf-8")
+    return response
 
 
 @ui3_login_required
@@ -376,6 +403,38 @@ def protocol_clone(request, pk):
         response.content = response.content + close.encode("utf-8")
         return with_toast(response, "Protocol cloned.")
     messages.success(request, "Protocol cloned.")
+    return redirect(reverse("ui3:protocols") + "?select={}".format(dest.id))
+
+
+@ui3_login_required
+@require_POST
+def protocol_convert_template(request, pk):
+    """Make a template copy of a step protocol. The original keeps its steps."""
+    proto = services.get_visible_protocol(request.user, pk)
+    if proto is None:
+        return _forbidden(request)
+    if (proto.template or "").strip():
+        message = "This protocol is already a template."
+        if is_htmx(request):
+            return htmx_error(message)
+        return HttpResponseBadRequest(message)
+    per_sample = request.POST.get("mode", "per_sample") != "once"
+    try:
+        dest, notes = services.convert_protocol_to_template(
+            request.user, proto, request.POST.get("name") or "", per_sample=per_sample,
+        )
+    except services.ProtocolTemplateError as exc:
+        message = "Could not convert: {}".format(exc)
+        if is_htmx(request):
+            return htmx_error(message)
+        messages.error(request, message)
+        return redirect(reverse("ui3:protocols") + "?select={}".format(proto.id))
+    message = " ".join(["Created template '{}'.".format(dest.name)] + notes)
+    if is_htmx(request):
+        ctx = _protocol_page_context(request, selected=dest)
+        response = render(request, "ui3/protocols/_workspace.html", ctx)
+        return with_toast(response, message)
+    messages.success(request, message)
     return redirect(reverse("ui3:protocols") + "?select={}".format(dest.id))
 
 

@@ -1,6 +1,6 @@
 <div class="tpl-list">
 {% for node in group.nodes %}
-<details class="tpl-entry"{% if node.kind == 'map' or editor_open %} open{% endif %} data-tpl-key='{{ node.key }}'>
+<details class="tpl-entry{% if node.error %} tpl-entry-error{% endif %}"{% if node.kind == 'map' or editor_open or node.error %} open{% endif %} data-tpl-key='{{ node.key }}'>
   <summary>
     <span class="tpl-entry-index">{{ node.number }}</span>
     <span class="tpl-entry-title">{% if node.kind == 'step' %}{{ node.item.software|default:"New command" }}{% elif node.kind == 'call' %}{% if node.anchor %}<a class="link link-hover" href="#{{ node.anchor }}" onclick="event.stopPropagation()">{{ node.item.call|default:"Choose block" }}</a>{% else %}{{ node.item.call|default:"Choose block" }}{% endif %}{% else %}For each sample{% endif %}</span>
@@ -12,6 +12,9 @@
     </span>
   </summary>
   <div class="tpl-entry-body">
+  {% if node.error %}
+  <div class="alert alert-warning text-sm" role="alert"><span>{{ node.error }}</span></div>
+  {% endif %}
   {% if node.kind == 'step' %}
   <label class="form-control"><span class="label">Software</span><input class="ui-input w-full" name="tf:{{ node.paths.software }}" value="{{ node.item.software }}"></label>
   <label class="form-control"><span class="label">Parameters</span><textarea class="ui-input w-full font-mono" rows="3" name="tf:{{ node.paths.parameter }}" data-ui3-complete>{{ node.item.parameter|default_if_none:"" }}</textarea></label>
@@ -54,7 +57,7 @@
 {% endfor %}
 <div class="ui-toolbar tpl-list-actions{% if show_save %} tpl-pipeline-actions{% endif %}">
   <button type="button" class="ui-btn" hx-post="{{ editor_url }}" hx-vals="{{ group.add_step }}">{{ group.add_command_label }}</button>
-  <button type="button" class="ui-btn" hx-post="{{ editor_url }}" hx-vals="{{ group.add_call }}">{{ group.add_call_label }}</button>
+  {% if group.add_call %}<button type="button" class="ui-btn" hx-post="{{ editor_url }}" hx-vals="{{ group.add_call }}">{{ group.add_call_label }}</button>{% endif %}
   {% if group.add_map %}<button type="button" class="ui-btn" hx-post="{{ editor_url }}" hx-vals="{{ group.add_map }}">{{ group.add_map_label }}</button>{% endif %}
   {% if show_save %}<button class="ui-btn ui-btn-primary" type="submit"><i class="fa-regular fa-floppy-disk"></i> {{ editor_submit_label }}</button>{% endif %}
 </div>

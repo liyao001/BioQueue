@@ -101,6 +101,7 @@ urlpatterns = [
     path("protocols/<int:pk>/bundle/files/", protocols.protocol_bundle_upload, name="protocol_bundle_upload"),
     path("protocols/<int:pk>/bundle/files/delete/", protocols.protocol_bundle_delete_file, name="protocol_bundle_delete_file"),
     path("protocols/<int:pk>/update/", protocols.protocol_update, name="protocol_update"),
+    path("protocols/<int:pk>/convert-template/", protocols.protocol_convert_template, name="protocol_convert_template"),
     path("protocols/<int:pk>/template/edit/", protocols.protocol_template_edit, name="protocol_template_edit"),
     path("protocols/<int:pk>/delete/", protocols.protocol_delete, name="protocol_delete"),
     path("protocols/<int:pk>/clone/", protocols.protocol_clone, name="protocol_clone"),

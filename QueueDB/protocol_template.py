@@ -17,7 +17,73 @@ _SUBSTITUTE_PASSES = 6
 
 
 class ProtocolTemplateError(ValueError):
-    """The template or sample sheet cannot be expanded."""
+    """The template or sample sheet cannot be expanded.
+
+    ``path`` is the JSON path of the pipeline or block entry the error belongs
+    to, such as ``["pipeline", 1, "steps", 0]``, or None when it is not tied to
+    one entry. The editor uses it to open and mark that entry.
+    """
+
+    def __init__(self, message, path=None):
+        super().__init__(message)
+        self.path = list(path) if path is not None else None
+
+
+_SAFE_SAMPLE_NAME = re.compile(r"^[A-Za-z0-9._-]*$")
+
+
+def describe_path(document, path):
+    """Readable location for a JSON path, such as "Pipeline › for each sample (entry 2) › command 1 (bwa)"."""
+    labels = []
+    node = document
+    index = 0
+    path = list(path or [])
+    while index < len(path):
+        key = path[index]
+        if key == "pipeline" and index == 0:
+            labels.append("Pipeline")
+            node = node.get("pipeline") if isinstance(node, dict) else None
+        elif key == "blocks" and index == 0 and index + 1 < len(path):
+            name = path[index + 1]
+            labels.append("Block '{}'".format(name))
+            blocks = node.get("blocks") if isinstance(node, dict) else None
+            node = blocks.get(name) if isinstance(blocks, dict) else None
+            index += 1
+        elif key == "steps":
+            node = node.get("steps") if isinstance(node, dict) else None
+        elif isinstance(key, int) and isinstance(node, list) and 0 <= key < len(node):
+            item = node[key]
+            labels.append(_entry_label(item, key))
+            node = item
+        else:
+            break
+        index += 1
+    return " › ".join(labels)
+
+
+def _entry_label(item, index):
+    number = index + 1
+    if not isinstance(item, dict):
+        return "entry {}".format(number)
+    if "map" in item:
+        return "for each sample (entry {})".format(number)
+    if "call" in item:
+        name = str(item.get("call") or "").strip() or "no block chosen"
+        return "block call {} ({})".format(number, name)
+    software = str(item.get("software") or "").strip() or "no software"
+    return "command {} ({})".format(number, software)
+
+
+def _locate(exc, document, path, called_from=None):
+    """Prefix an error with where it happened. The innermost location wins."""
+    if exc.path is not None:
+        return exc
+    where = describe_path(document, path)
+    message = str(exc)
+    if called_from:
+        message = "{} This block is called from {}.".format(message, called_from)
+    located = ProtocolTemplateError("{}: {}".format(where, message) if where else message, path=path)
+    return located
 
 
 class ExpandedStep:
@@ -113,6 +179,11 @@ def normalize_template(payload):
         for key in ("force_local", "gpu_step"):
             if key in step and (not isinstance(step[key], (bool, int)) or step[key] not in (0, 1)):
                 raise ProtocolTemplateError(f"Step {key} must be true or false.")
+    # Structure alone does not prove a job can run: a merge placed before the
+    # samples that write its inputs passes the checks above and fails every
+    # job. Expand once with example samples, as the preview does.
+    files, sheet = example_inputs(document)
+    expand_document(document, ";".join(files), sheet)
     return canonical_template(document)
 
 
@@ -130,6 +201,103 @@ def template_step_items(document):
     for block in (document.get("blocks") or {}).values():
         if isinstance(block, dict):
             yield from visit(block.get("steps"))
+
+
+def _numbered_selectors(document):
+    """Highest N used in {{samples.N.field}}, so example samples reach it."""
+    highest = 0
+
+    def visit(value):
+        nonlocal highest
+        if isinstance(value, str):
+            for body in TOKEN_RE.findall(value):
+                parts = body.split("||", 1)[0].strip().split(".")
+                if len(parts) == 3 and parts[0] == "samples" and parts[1].isdigit():
+                    highest = max(highest, int(parts[1]))
+        elif isinstance(value, dict):
+            for item in value.values():
+                visit(item)
+        elif isinstance(value, list):
+            for item in value:
+                visit(item)
+
+    visit(document)
+    return highest
+
+
+def metadata_fields(document):
+    """Sample fields a template reads but never declares.
+
+    The job supplies these in its sample sheet (a condition, a barcode). A
+    preview or save check fills them with ``<name>`` instead of failing.
+    """
+    blocks = document.get("blocks") if isinstance(document.get("blocks"), dict) else {}
+    known = _known_sample_fields(document, blocks)
+    found = []
+
+    def visit(value):
+        if isinstance(value, str):
+            for body in TOKEN_RE.findall(value):
+                base = body.split("||", 1)[0].strip()
+                if "||" in body:
+                    continue
+                parts = [part.strip() for part in base.split(".") if part.strip()]
+                if len(parts) < 2 or parts[0] not in ("sample", "samples"):
+                    continue
+                key = parts[-1]
+                if key in known or key in found or key in ("first", "last") or key.isdigit():
+                    continue
+                found.append(key)
+        elif isinstance(value, dict):
+            for item in value.values():
+                visit(item)
+        elif isinstance(value, list):
+            for item in value:
+                visit(item)
+
+    visit(document.get("pipeline"))
+    visit(blocks)
+    return found
+
+
+def example_inputs(document, count=2):
+    """Example input files and a sample sheet for a preview or a save check.
+
+    Returns ``(files, sheet_json)``. The sheet only carries placeholder values
+    for metadata fields; files come from the input list.
+    """
+    schema = document.get("samples") if isinstance(document.get("samples"), dict) else {}
+    try:
+        group = _group_size(schema)
+    except ProtocolTemplateError:
+        group = 1
+    count = max(1, count, _numbered_selectors(document))
+    count = min(count, MAX_SAMPLES)
+    files = []
+    for number in range(1, count + 1):
+        if group == 1:
+            files.append("sample{}.fq.gz".format(number))
+        else:
+            files.extend("sample{}_R{}.fq.gz".format(number, slot) for slot in range(1, group + 1))
+    extra = metadata_fields(document)
+    sheet = json.dumps([{key: "<{}>".format(key) for key in extra} for _ in range(count)]) if extra else ""
+    return files, sheet
+
+
+EXAMPLE_JOB_NAME = "JOB"
+
+
+def example_text(text, files, job_name=EXAMPLE_JOB_NAME):
+    """Show a command with example inputs in place of job placeholders."""
+    current = "" if text is None else str(text)
+
+    def input_slot(match):
+        position = int(match.group(1)) - 1
+        return files[position] if 0 <= position < len(files) else match.group(0)
+
+    current = re.sub(r"\{\{InputFile:(\d+)\}\}", input_slot, current)
+    current = current.replace("{{InputFile}}", " ".join(files))
+    return current.replace("{{JobName}}", job_name)
 
 
 def resolve_template_environments(document, owner_id):
@@ -182,8 +350,8 @@ def expand_document(document, input_file, sample_sheet):
         split_input_files(input_file),
         parse_sample_sheet(sample_sheet),
     )
-    ctx = _ExpandContext(document.get("blocks") or {}, records)
-    _expand_items(document.get("pipeline") or [], ctx, sample=None)
+    ctx = _ExpandContext(document.get("blocks") or {}, records, document)
+    _expand_items(document.get("pipeline") or [], ctx, sample=None, path=["pipeline"])
     if not ctx.steps:
         raise ProtocolTemplateError("Template expanded to zero steps.")
     if len(ctx.steps) > MAX_STEPS:
@@ -257,6 +425,7 @@ def build_records(schema, input_files, sheet):
             )
         else:
             name = str(name).strip()
+        _check_sample_name(name, number)
         record = {
             "index": str(number),
             "name": name,
@@ -277,7 +446,26 @@ def build_records(schema, input_files, sheet):
             record[str(key)] = "" if value is None else str(value)
         _resolve_self_refs(record)
         records.append(record)
+    seen = {}
+    for number, record in enumerate(records, start=1):
+        name = record["name"]
+        if name in seen:
+            raise ProtocolTemplateError(
+                f"Samples {seen[name]} and {number} are both named '{name}'. "
+                "Sample names must be unique, or their output files overwrite each other."
+            )
+        seen[name] = number
     return records
+
+
+def _check_sample_name(name, number):
+    """A sample name ends up in file names and command arguments."""
+    plain = TOKEN_RE.sub("", name)
+    if not _SAFE_SAMPLE_NAME.match(plain):
+        raise ProtocolTemplateError(
+            f"Sample {number} name '{name}' can only use letters, digits, '.', '_' and '-'. "
+            "Spaces and slashes break the commands that use it."
+        )
 
 
 class _Bind:
@@ -289,7 +477,8 @@ class _Bind:
 
 
 class _ExpandContext:
-    def __init__(self, blocks, records):
+    def __init__(self, blocks, records, document=None):
+        self.document = document if isinstance(document, dict) else {"blocks": blocks}
         self.blocks = blocks
         self.records = records
         self.shared = {}
@@ -339,66 +528,176 @@ def _validate_document(document):
 
     has_step = False
 
-    def check_items(items, in_map=False, stack=()):
+    def check_items(items, in_map=False, stack=(), path=("pipeline",), called_from=None):
         nonlocal has_step
         if not isinstance(items, list):
-            raise ProtocolTemplateError("steps must be a list.")
-        for item in items:
-            if not isinstance(item, dict):
-                raise ProtocolTemplateError(
-                    "Each pipeline entry must be a JSON object."
-                )
-            if "map" in item:
-                if in_map or stack:
-                    raise ProtocolTemplateError("Nested maps are not supported.")
-                if item.get("map") != "samples":
-                    raise ProtocolTemplateError('Only map: "samples" is supported.')
-                check_items(item.get("steps"), True, stack)
-            elif "call" in item:
-                name = str(item.get("call") or "").strip()
-                if name in stack:
-                    raise ProtocolTemplateError(f"Block '{name}' calls itself.")
-                block = blocks.get(name)
-                if not isinstance(block, dict):
-                    raise ProtocolTemplateError(f"Unknown block '{name}'.")
-                args = item.get("args") or {}
-                if not isinstance(args, dict):
-                    raise ProtocolTemplateError("call args must be a JSON object.")
-                for value in args.values():
-                    check_tokens(value, in_map)
-                check_items(block.get("steps"), in_map, stack + (name,))
-            elif "software" in item:
-                if not str(item.get("software") or "").strip():
-                    raise ProtocolTemplateError("A step is missing software.")
-                has_step = True
-                outputs = item.get("outputs") or {}
-                if not isinstance(outputs, dict):
-                    raise ProtocolTemplateError("outputs must be a JSON object.")
-                for value in [
-                    item.get("parameter", ""),
-                    item.get("version_check", ""),
-                    *outputs.values(),
-                ]:
-                    check_tokens(value, in_map)
-            else:
-                raise ProtocolTemplateError("Each entry needs software, call, or map.")
+            raise _locate(ProtocolTemplateError("steps must be a list."), document, list(path[:-1]) or list(path))
+        for index, item in enumerate(items):
+            here = list(path) + [index]
+            try:
+                check_item(item, in_map, stack, here)
+            except ProtocolTemplateError as exc:
+                raise _locate(exc, document, here, called_from) from exc
+
+    def check_item(item, in_map, stack, here):
+        nonlocal has_step
+        if not isinstance(item, dict):
+            raise ProtocolTemplateError("Each pipeline entry must be a JSON object.")
+        if "map" in item:
+            if in_map or stack:
+                raise ProtocolTemplateError("Nested maps are not supported.")
+            if item.get("map") != "samples":
+                raise ProtocolTemplateError('Only map: "samples" is supported.')
+            check_items(item.get("steps"), True, stack, tuple(here) + ("steps",))
+        elif "call" in item:
+            name = str(item.get("call") or "").strip()
+            if not name:
+                raise ProtocolTemplateError("Choose a block for this call.")
+            if name in stack:
+                raise ProtocolTemplateError(f"Block '{name}' calls itself.")
+            block = blocks.get(name)
+            if not isinstance(block, dict):
+                raise ProtocolTemplateError(f"Unknown block '{name}'.")
+            args = item.get("args") or {}
+            if not isinstance(args, dict):
+                raise ProtocolTemplateError("call args must be a JSON object.")
+            for value in args.values():
+                check_tokens(value, in_map)
+            caller = describe_path(document, here)
+            check_items(block.get("steps"), in_map, stack + (name,), ("blocks", name, "steps"), caller)
+        elif "software" in item:
+            if not str(item.get("software") or "").strip():
+                raise ProtocolTemplateError("Enter the software this command runs.")
+            has_step = True
+            outputs = item.get("outputs") or {}
+            if not isinstance(outputs, dict):
+                raise ProtocolTemplateError("outputs must be a JSON object.")
+            for value in [
+                item.get("parameter", ""),
+                item.get("version_check", ""),
+                *outputs.values(),
+            ]:
+                check_tokens(value, in_map)
+        else:
+            raise ProtocolTemplateError("Each entry needs software, call, or map.")
 
     check_items(document.get("pipeline"))
     if not has_step:
-        raise ProtocolTemplateError("Template expanded to zero steps.")
+        raise ProtocolTemplateError("Add at least one command.")
+    _check_block_arguments(document, blocks)
     _reject_field_typos(document, blocks)
 
 
+def _single_names(value, found):
+    """{{name}} tokens with no dot: block arguments or job parameters."""
+    if isinstance(value, str):
+        for body in TOKEN_RE.findall(value):
+            base, has_default = body, "||" in body
+            if has_default:
+                base = body.split("||", 1)[0]
+            base = base.strip()
+            if not base or "." in base or ":" in base:
+                continue
+            found[base] = found.get(base, True) and has_default
+    elif isinstance(value, dict):
+        for item in value.values():
+            _single_names(item, found)
+    elif isinstance(value, list):
+        for item in value:
+            _single_names(item, found)
+
+
+def _block_argument_uses(block):
+    """Names a block reads as {{name}}, mapped to True when every use has a default."""
+    found = {}
+    for item in block.get("steps") or [] if isinstance(block, dict) else []:
+        if not isinstance(item, dict):
+            continue
+        if "software" in item:
+            _single_names([item.get("parameter"), item.get("version_check"), item.get("outputs")], found)
+        elif "call" in item:
+            _single_names(item.get("args"), found)
+    return found
+
+
+def _block_calls(document):
+    """``(path, item)`` for every block call in the pipeline and in blocks."""
+    calls = []
+
+    def visit(items, path):
+        for index, item in enumerate(items if isinstance(items, list) else []):
+            if not isinstance(item, dict):
+                continue
+            here = path + [index]
+            if "call" in item:
+                calls.append((here, item))
+            if "map" in item:
+                visit(item.get("steps"), here + ["steps"])
+
+    visit(document.get("pipeline"), ["pipeline"])
+    for name, block in (document.get("blocks") or {}).items():
+        if isinstance(block, dict):
+            visit(block.get("steps"), ["blocks", name, "steps"])
+    return calls
+
+
+def _check_block_arguments(document, blocks):
+    """Catch argument names that do not match what the block reads.
+
+    A block reads an argument as {{name}}. A name the call passes but the block
+    never reads is a typo, and the block's {{name}} would silently become an
+    empty job parameter instead.
+    """
+    calls = _block_calls(document)
+    passed_by_block = {}
+    for _path, item in calls:
+        name = str(item.get("call") or "").strip()
+        args = item.get("args") if isinstance(item.get("args"), dict) else {}
+        passed_by_block.setdefault(name, set()).update(str(key) for key in args)
+    for path, item in calls:
+        name = str(item.get("call") or "").strip()
+        block = blocks.get(name)
+        if not isinstance(block, dict):
+            continue
+        uses = _block_argument_uses(block)
+        args = item.get("args") if isinstance(item.get("args"), dict) else {}
+        for key in args:
+            key = str(key)
+            if key in uses:
+                continue
+            match = _closest_field(key, set(uses))
+            hint = f" Did you mean '{match}'?" if match else ""
+            raise _locate(
+                ProtocolTemplateError(f"Block '{name}' does not use the argument '{key}'.{hint}"),
+                document,
+                path,
+            )
+        for key, has_default in uses.items():
+            if has_default or key in args or key not in passed_by_block.get(name, set()):
+                continue
+            raise _locate(
+                ProtocolTemplateError(
+                    f"This call does not pass '{key}'. Block '{name}' reads {{{{{key}}}}} and another call passes it."
+                ),
+                document,
+                path,
+            )
+
+
 def _edit_distance(left, right):
+    """Edits between two names. Swapping two neighbouring letters counts as one."""
     if abs(len(left) - len(right)) > 1:
         return 2
-    previous = list(range(len(right) + 1))
+    rows = [list(range(len(right) + 1))]
     for i, char in enumerate(left, start=1):
         current = [i]
         for j, other in enumerate(right, start=1):
-            current.append(min(previous[j] + 1, current[-1] + 1, previous[j - 1] + (char != other)))
-        previous = current
-    return previous[-1]
+            cost = min(rows[-1][j] + 1, current[-1] + 1, rows[-1][j - 1] + (char != other))
+            if i > 1 and j > 1 and char == right[j - 2] and left[i - 2] == other:
+                cost = min(cost, rows[-2][j - 2] + 1)
+            current.append(cost)
+        rows.append(current)
+    return rows[-1][-1]
 
 
 def _closest_field(name, known):
@@ -460,30 +759,37 @@ def _reject_field_typos(document, blocks):
     """
     known = _known_sample_fields(document, blocks)
 
-    def visit(value):
-        if isinstance(value, str):
-            for body in TOKEN_RE.findall(value):
-                base = body.split("||", 1)[0].strip()
-                parts = [part.strip() for part in base.split(".") if part.strip()]
-                if len(parts) < 2 or parts[0] not in ("sample", "samples", "shared"):
-                    continue
-                key = parts[-1]
-                if key in known or key in ("first", "last") or key.isdigit():
-                    continue
-                match = _closest_field(key, known)
-                if match:
-                    kind = "shared" if parts[0] == "shared" else "sample"
-                    raise ProtocolTemplateError(
-                        f"Unknown {kind} field '{key}'. Did you mean '{match}'?"
-                    )
-        elif isinstance(value, dict):
-            for item in value.values():
-                visit(item)
-        elif isinstance(value, list):
-            for item in value:
-                visit(item)
+    def check(value):
+        for body in TOKEN_RE.findall(value):
+            base = body.split("||", 1)[0].strip()
+            parts = [part.strip() for part in base.split(".") if part.strip()]
+            if len(parts) < 2 or parts[0] not in ("sample", "samples", "shared"):
+                continue
+            key = parts[-1]
+            if key in known or key in ("first", "last") or key.isdigit():
+                continue
+            match = _closest_field(key, known)
+            if match:
+                kind = "shared" if parts[0] == "shared" else "sample"
+                raise ProtocolTemplateError(
+                    f"Unknown {kind} field '{key}'. Did you mean '{match}'?"
+                )
 
-    visit(document)
+    def visit(value, path, entry):
+        if isinstance(value, str):
+            try:
+                check(value)
+            except ProtocolTemplateError as exc:
+                raise _locate(exc, document, entry) if entry else exc from exc
+        elif isinstance(value, dict):
+            is_entry = path and isinstance(path[-1], int)
+            for key, item in value.items():
+                visit(item, path + [key], path if is_entry else entry)
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                visit(item, path + [index], entry)
+
+    visit(document, [], None)
 
 
 def _group_size(schema):
@@ -542,23 +848,47 @@ def _resolve_self_refs(record):
             return
 
 
-def _expand_items(items, ctx, sample):
+def _expand_items(items, ctx, sample, path, args=None, called_from=None):
+    """Expand one list of entries. ``args`` is set inside a block call."""
     if not isinstance(items, list):
         raise ProtocolTemplateError("steps must be a list.")
-    for item in items:
-        if not isinstance(item, dict):
-            raise ProtocolTemplateError("Each pipeline entry must be a JSON object.")
-        if "map" in item:
-            _expand_map(item, ctx, sample)
-        elif "call" in item:
-            _expand_call(item, ctx, sample)
-        elif "software" in item:
-            _expand_software(item, ctx, sample)
-        else:
-            raise ProtocolTemplateError("Each entry needs software, call, or map.")
+    for index, item in enumerate(items):
+        here = list(path) + [index]
+        try:
+            _expand_entry(item, ctx, sample, here, args)
+        except ProtocolTemplateError as exc:
+            raise _locate(exc, ctx.document, here, called_from) from exc
 
 
-def _expand_map(item, ctx, sample):
+def _expand_entry(item, ctx, sample, here, args):
+    if not isinstance(item, dict):
+        raise ProtocolTemplateError("Each pipeline entry must be a JSON object.")
+    if "map" in item:
+        if args is not None:
+            raise ProtocolTemplateError("Nested maps are not supported.")
+        _expand_map(item, ctx, sample, here)
+    elif "call" in item:
+        if args is not None:
+            # Resolve this call's args in the current argument scope, then enter
+            # the block with only the callee's arguments so names do not leak.
+            inner = dict(item)
+            raw_args = inner.get("args") or {}
+            if not isinstance(raw_args, dict):
+                raise ProtocolTemplateError("call args must be a JSON object.")
+            bind = _Bind(ctx.records, sample, ctx.shared, args)
+            inner["args"] = {
+                str(key): _substitute("" if value is None else str(value), bind)
+                for key, value in raw_args.items()
+            }
+            item = inner
+        _expand_call(item, ctx, sample, here)
+    elif "software" in item:
+        _expand_software(item, ctx, sample, args)
+    else:
+        raise ProtocolTemplateError("Each entry needs software, call, or map.")
+
+
+def _expand_map(item, ctx, sample, here):
     if item.get("map") != "samples":
         raise ProtocolTemplateError('Only map: "samples" is supported.')
     if sample is not None:
@@ -567,13 +897,13 @@ def _expand_map(item, ctx, sample):
     if not isinstance(body, list):
         raise ProtocolTemplateError("map.steps must be a list.")
     for record in ctx.records:
-        _expand_items(body, ctx, sample=record)
+        _expand_items(body, ctx, record, list(here) + ["steps"])
 
 
-def _expand_call(item, ctx, sample):
+def _expand_call(item, ctx, sample, here):
     name = str(item.get("call") or "").strip()
     if not name:
-        raise ProtocolTemplateError("call is missing a block name.")
+        raise ProtocolTemplateError("Choose a block for this call.")
     if name in ctx.stack:
         raise ProtocolTemplateError(f"Block '{name}' calls itself.")
     block = ctx.blocks.get(name)
@@ -592,45 +922,18 @@ def _expand_call(item, ctx, sample):
     ctx.stack.append(name)
     try:
         # Arguments are visible as {{name}} inside the block, alongside {{sample.*}}.
-        _expand_items_with_args(body, ctx, sample, args)
+        _expand_items(
+            body, ctx, sample, ["blocks", name, "steps"], args=args,
+            called_from=describe_path(ctx.document, here),
+        )
     finally:
         ctx.stack.pop()
-
-
-def _expand_items_with_args(items, ctx, sample, args):
-    """Like _expand_items, but software/call substitution sees block arguments."""
-    if not isinstance(items, list):
-        raise ProtocolTemplateError("steps must be a list.")
-    for item in items:
-        if not isinstance(item, dict):
-            raise ProtocolTemplateError("Each pipeline entry must be a JSON object.")
-        if "map" in item:
-            raise ProtocolTemplateError("Nested maps are not supported.")
-        if "call" in item:
-            # Resolve this call's args in the current argument scope, then enter the block
-            # with only the callee's arguments so names do not leak across blocks.
-            inner = dict(item)
-            raw_args = inner.get("args") or {}
-            if not isinstance(raw_args, dict):
-                raise ProtocolTemplateError("call args must be a JSON object.")
-            bind = _Bind(ctx.records, sample, ctx.shared, args)
-            resolved = {}
-            for key, value in raw_args.items():
-                resolved[str(key)] = _substitute(
-                    "" if value is None else str(value), bind
-                )
-            inner["args"] = resolved
-            _expand_call(inner, ctx, sample)
-        elif "software" in item:
-            _expand_software(item, ctx, sample, args)
-        else:
-            raise ProtocolTemplateError("Each entry needs software, call, or map.")
 
 
 def _expand_software(item, ctx, sample, args=None):
     software = str(item.get("software") or "").strip()
     if not software:
-        raise ProtocolTemplateError("A step is missing software.")
+        raise ProtocolTemplateError("Enter the software this command runs.")
     raw_parameter = "" if item.get("parameter") is None else str(item.get("parameter"))
     raw_version = (
         "" if item.get("version_check") is None else str(item.get("version_check"))

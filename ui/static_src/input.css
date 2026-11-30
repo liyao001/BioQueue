@@ -256,6 +256,9 @@
       background: #f8fafc;
       border-radius: 0.5rem;
     }
+    /* The entry the preview or save check points at. */
+    .tpl-entry-error { border-color: #d97706; box-shadow: 0 0 0 2px rgba(217, 119, 6, 0.25); }
+    .tpl-entry-error > summary { background: #fffbeb; }
     .tpl-entry > summary::-webkit-details-marker { display: none; }
     .tpl-entry > summary::marker { content: ""; }
     .tpl-entry > summary:hover { background: #f1f5f9; }

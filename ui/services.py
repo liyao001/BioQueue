@@ -39,11 +39,9 @@ from QueueDB.protocol_template import (
     TOKEN_RE,
     ProtocolTemplateError,
     build_records,
-    expand_document,
     expand_job,
     is_template_payload,
     normalize_template,
-    outline_document,
     parse_sample_sheet,
     resolve_template_environments,
     template_input_files,
@@ -1661,6 +1659,113 @@ def delete_protocol_bundle(protocol_id):
     delete_bundle(protocol_id)
 
 
+_INPUT_SLOT_RE = re.compile(r"\{\{InputFile:(\d+)\}\}")
+# Placeholders that name earlier steps by position. A template's expanded list
+# interleaves samples, so these point somewhere else after conversion.
+_STEP_OUTPUT_RE = re.compile(r"\{\{(?:LastOutput|Output|Suffix)(?::|\}\})", re.IGNORECASE)
+
+
+def _per_sample_text(text):
+    """Rewrite one-job placeholders to the running sample's values."""
+    text = _INPUT_SLOT_RE.sub(lambda match: "{{{{sample.r{}}}}}".format(match.group(1)), text or "")
+    text = text.replace("{{InputFile}}", "{{sample.files}}")
+    # Each sample needs its own output names; prefix is {{JobName}}_<sample>.
+    return text.replace("{{JobName}}", "{{sample.prefix}}")
+
+
+def template_document_from_steps(protocol, per_sample=True):
+    """A template document built from a step protocol's commands.
+
+    ``per_sample`` puts every command inside For each sample and rewrites
+    {{InputFile:N}}, {{InputFile}}, and {{JobName}} to the sample's files and
+    prefix. Otherwise every command runs once, unchanged. Returns
+    ``(document, notes)``; notes are things to check after converting.
+    """
+    steps = list(protocol_steps(protocol))
+    if not steps:
+        raise ProtocolTemplateError("This protocol has no steps to convert.")
+    group = 1
+    if per_sample:
+        for step in steps:
+            for text in (step.parameter, step.version_check):
+                for slot in _INPUT_SLOT_RE.findall(text or ""):
+                    group = max(group, int(slot))
+    items = []
+    positional = []
+    for number, step in enumerate(steps, start=1):
+        parameter = step.parameter or ""
+        version_check = step.version_check or ""
+        if _STEP_OUTPUT_RE.search(parameter) or _STEP_OUTPUT_RE.search(version_check):
+            positional.append(str(number))
+        if per_sample:
+            parameter = _per_sample_text(parameter)
+            version_check = _per_sample_text(version_check)
+        item = {"software": step.software, "parameter": parameter}
+        if version_check.strip():
+            item["version_check"] = version_check
+        if step.env_id:
+            item["env"] = step.env.name
+        if step.force_local:
+            item["force_local"] = True
+        if step.gpu_step:
+            item["gpu_step"] = True
+        items.append(item)
+    pipeline = [{"map": "samples", "steps": items}] if per_sample else items
+    document = {
+        "samples": {"group": group, "name": "rep{{index}}", "fields": {}},
+        "blocks": {},
+        "pipeline": pipeline,
+    }
+    notes = []
+    if per_sample and group > 1:
+        notes.append(
+            "Files per sample is {} because the commands use {{{{InputFile:{}}}}}.".format(group, group)
+        )
+    if positional:
+        notes.append(
+            "Check command{} {}: placeholders such as {{{{LastOutput}}}} name earlier steps by position, "
+            "and a template runs every sample's commands in one list. Use an output name instead.".format(
+                "s" if len(positional) > 1 else "", ", ".join(positional)
+            )
+        )
+    if not per_sample:
+        notes.append(
+            "Every command runs once. Add For each sample for the commands that repeat per sample."
+        )
+    return document, notes
+
+
+def convert_protocol_to_template(user, src, name, per_sample=True):
+    """Create a template protocol from a step protocol. The original is left as it is."""
+    document, notes = template_document_from_steps(src, per_sample=per_sample)
+    owner = delegate_for(user)
+    template = normalize_template(document)
+    resolve_template_environments(json.loads(template), owner.id)
+    dest = ProtocolList.objects.create(
+        name=(name or "").strip() or "{} (template)".format(src.name),
+        description=src.description,
+        user=owner,
+        template=template,
+    )
+    _copy_protocol_bundle(src.id, dest.id)
+    _recompute_protocol_ver(dest)
+    return dest, notes
+
+
+def template_starters():
+    """Starter templates for the New Template page."""
+    from .template_examples import list_examples
+
+    return list_examples()
+
+
+def template_starter(key):
+    """``(document, description)`` for a starter key; unknown keys give the blank starter."""
+    from .template_examples import example_document
+
+    return example_document(key)
+
+
 class ProtocolDeleteError(ValueError):
     """User-facing reason a protocol was not deleted."""
 
@@ -2732,25 +2837,18 @@ def template_context(protocol):
         empty.update(template_active=True, template_source=raw, template_error="Stored template is not a JSON object.")
         return empty
     pretty = json.dumps(document, indent=2, sort_keys=True)
-    schema = document.get("samples") if isinstance(document.get("samples"), dict) else {}
-    try:
-        group = int(schema.get("group") or 1)
-    except (TypeError, ValueError):
-        group = 1
-    group = max(group, 1)
-    dummy = ";".join("file{}".format(index) for index in range(1, group * 2 + 1))
-    error = ""
-    preview = []
-    try:
-        preview = expand_document(document, dummy, "")
-    except ProtocolTemplateError as exc:
-        error = str(exc)
+    from .template_editor import template_preview
+
+    preview = template_preview(document, 2)
     return {
         "template_active": True,
         "template_source": pretty,
-        "template_outline": outline_document(document),
-        "template_preview": preview,
-        "template_error": error,
+        "template_outline": preview["outline"],
+        "template_preview": preview["steps"],
+        "template_preview_files": preview["files"],
+        "template_preview_metadata": preview["metadata"],
+        "template_preview_job_name": preview["job_name"],
+        "template_error": preview["error"],
     }
 
 def runnable_steps(job):

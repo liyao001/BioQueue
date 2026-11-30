@@ -1,0 +1,7 @@
+{# Example values the preview uses in place of a real job's inputs. #}
+<p class="text-xs opacity-70">
+  Shown with example inputs: <span class="font-mono break-all">{{ files|join:" " }}</span>,
+  job name <span class="font-mono">{{ job_name }}</span>.{% if metadata %}
+  Fields each job fills in on its Samples list appear as
+  <span class="font-mono">{% for key in metadata %}&lt;{{ key }}&gt;{% if not forloop.last %} {% endif %}{% endfor %}</span>.{% endif %}
+</p>

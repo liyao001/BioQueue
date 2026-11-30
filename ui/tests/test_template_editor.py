@@ -131,12 +131,16 @@ class TemplateEditorTests(Ui3TestCase):
         self.assertContains(response, "one input file per sample")
         self.assertContains(response, "Add for each sample")
         self.assertContains(response, "Add command (runs once)")
-        self.assertContains(response, "under <strong>Reusable blocks</strong>")
+        self.assertContains(response, "inside <strong>For each sample</strong>")
         self.assertContains(response, "Commands.")
         self.assertContains(response, "Rename block")
         self.assertContains(response, "class=\"tpl-entry\" open")
         self.assertContains(response, 'id="template-editor"')
-        self.assertContains(response, "process_sample")
+        self.assertContains(response, "Processing {{sample.name}} with {{sample.r1}}")
+        self.assertContains(response, "Start from")
+        self.assertContains(response, "?example=paired")
+        # No block exists yet, so there is nothing to call.
+        self.assertNotContains(response, "Add block call")
         self.assertContains(response, "Create protocol")
         self.assertContains(response, reverse("ui3:protocol_template_create_edit"))
         self.assertContains(response, 'id="ui3-tokens"')
@@ -145,14 +149,14 @@ class TemplateEditorTests(Ui3TestCase):
         blank = services.blank_template_document()
         response = self.client.post(reverse("ui3:protocol_template_create_edit"), {
             "template": json.dumps(blank), "template_mode": "visual", "editor_action": "add_step",
-            "editor_path": json.dumps(["blocks", "process_sample", "steps"]),
-            'tf:["blocks","process_sample","steps",0,"parameter"]': "kept draft",
+            "editor_path": json.dumps(["pipeline", 0, "steps"]),
+            'tf:["pipeline",0,"steps",0,"parameter"]': "kept draft",
         }, HTTP_HX_REQUEST="true")
         self.assertEqual(response.status_code, 200)
         self.assertNotContains(response, "<html")
         draft = json.loads(response.context["editor"]["source"])
-        self.assertEqual(draft["blocks"]["process_sample"]["steps"][0]["parameter"], "kept draft")
-        self.assertEqual(len(draft["blocks"]["process_sample"]["steps"]), 2)
+        self.assertEqual(draft["pipeline"][0]["steps"][0]["parameter"], "kept draft")
+        self.assertEqual(len(draft["pipeline"][0]["steps"]), 2)
         self.assertFalse(ProtocolList.objects.filter(name="From GUI").exists())
 
         response = self.client.post(reverse("ui3:protocol_template_create"), {
@@ -160,16 +164,16 @@ class TemplateEditorTests(Ui3TestCase):
             "description": "built in forms",
             "template": response.context["editor"]["source"],
             "template_mode": "visual",
-            'tf:["blocks","process_sample","steps",0,"software"]': "fastp",
-            'tf:["blocks","process_sample","steps",0,"parameter"]': "-i {{sample.r1}}",
-            'tf:["blocks","process_sample","steps",1,"software"]': "echo",
-            'tf:["blocks","process_sample","steps",1,"parameter"]': "done",
+            'tf:["pipeline",0,"steps",0,"software"]': "fastp",
+            'tf:["pipeline",0,"steps",0,"parameter"]': "-i {{sample.r1}}",
+            'tf:["pipeline",0,"steps",1,"software"]': "echo",
+            'tf:["pipeline",0,"steps",1,"parameter"]': "done",
         })
         self.assertEqual(response.status_code, 302)
         proto = ProtocolList.objects.get(name="From GUI")
         self.assertIn("select={}".format(proto.id), response["Location"])
         saved = json.loads(proto.template)
-        self.assertEqual(saved["blocks"]["process_sample"]["steps"][0]["software"], "fastp")
+        self.assertEqual(saved["pipeline"][0]["steps"][0]["software"], "fastp")
         self.assertEqual(saved["pipeline"][0]["map"], "samples")
         self.assertTrue(proto.ver)
 
@@ -186,7 +190,7 @@ class TemplateEditorTests(Ui3TestCase):
             "template_mode": "json",
         })
         self.assertEqual(response.status_code, 400)
-        self.assertContains(response, "missing software", status_code=400)
+        self.assertContains(response, "Enter the software this command runs.", status_code=400)
         self.assertFalse(ProtocolList.objects.filter(name="Broken").exists())
 
     def test_invalid_json_is_kept_on_the_create_form(self):

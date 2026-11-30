@@ -27,6 +27,12 @@
               onclick="document.getElementById('clone-form').classList.toggle('hidden')">
         <i class="fa-regular fa-copy"></i> Clone
       </button>
+      {% if not template_active %}
+      <button type="button" class="ui-btn"
+              onclick="document.getElementById('convert-form').classList.toggle('hidden')">
+        <i class="fa-solid fa-layer-group"></i> Make template
+      </button>
+      {% endif %}
       {% if can_edit_selected %}
       <button type="button" class="ui-btn"
               onclick="document.getElementById('share-form').classList.toggle('hidden')">
@@ -64,6 +70,32 @@
     </label>
     <button class="ui-btn ui-btn-primary" type="submit">Clone protocol</button>
   </form>
+
+  {% if not template_active %}
+  <form id="convert-form" class="hidden border border-base-300 rounded-md p-3 space-y-3 bg-base-200/40"
+        method="post" action="{% url 'ui3:protocol_convert_template' selected.id %}"
+        hx-post="{% url 'ui3:protocol_convert_template' selected.id %}"
+        hx-target="#protocol-workspace" hx-swap="outerHTML">
+    {% csrf_token %}
+    <p class="text-sm">Creates a new template protocol from these steps. This protocol and its jobs are not changed.</p>
+    <label class="form-control">
+      <div class="label"><span class="label-text">Template name</span></div>
+      <input class="ui-input w-full" name="name" value="{{ selected.name }} (template)" required>
+    </label>
+    <fieldset class="space-y-1">
+      <legend class="text-sm font-medium">The commands</legend>
+      <label class="label cursor-pointer justify-start gap-2 px-0 items-start">
+        <input type="radio" class="radio radio-sm mt-0.5" name="mode" value="per_sample" checked>
+        <span class="label-text">{% verbatim %}Run for each sample. {{InputFile:1}} becomes {{sample.r1}}, and {{JobName}} becomes {{sample.prefix}} so each sample writes its own files.{% endverbatim %}</span>
+      </label>
+      <label class="label cursor-pointer justify-start gap-2 px-0 items-start">
+        <input type="radio" class="radio radio-sm mt-0.5" name="mode" value="once">
+        <span class="label-text">Run once, unchanged. Add For each sample afterwards.</span>
+      </label>
+    </fieldset>
+    <button class="ui-btn ui-btn-primary" type="submit">Create template</button>
+  </form>
+  {% endif %}
 
   {% if can_edit_selected %}
   <form id="share-form" class="hidden border border-base-300 rounded-md p-3 space-y-3 bg-base-200/40"
@@ -150,6 +182,7 @@
       <span class="tpl-entry-meta">{{ template_preview|length }} command{{ template_preview|length|pluralize }} for two samples</span>
     </summary>
     <div class="tpl-entry-body">
+    {% include "ui3/protocols/_preview_inputs.html" with files=template_preview_files job_name=template_preview_job_name metadata=template_preview_metadata %}
     <div class="overflow-x-auto border border-base-300 rounded-md">
       <table class="table table-sm w-full step-table">
         <thead>

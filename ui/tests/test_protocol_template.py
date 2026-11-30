@@ -350,7 +350,8 @@ class TemplateUiTests(Ui3TestCase):
         self.assertContains(page, "for each sample")
         self.assertContains(
             page,
-            "merge -fh {{JobName}}_rep1.bam {{JobName}}_merged.bam {{JobName}}_rep1.bam {{JobName}}_rep2.bam",
+            # The preview shows the example job name in place of {{JobName}}.
+            "merge -fh JOB_rep1.bam JOB_merged.bam JOB_rep1.bam JOB_rep2.bam",
         )
         self.assertContains(page, "Template editor")
         self.assertNotContains(page, 'id="protocol-steps"')

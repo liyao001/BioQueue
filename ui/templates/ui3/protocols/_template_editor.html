@@ -38,8 +38,9 @@
         <span class="label-text-alt mt-1">Updates this preview only. The job uses however many samples its input files make.</span>
       </label>
       {% if editor.preview_error %}
-      <div class="alert alert-warning text-sm"><span>{{ editor.preview_error }}</span></div>
+      <div class="alert alert-warning text-sm" role="alert"><span>{{ editor.preview_error }}</span></div>
       {% endif %}
+      {% include "ui3/protocols/_preview_inputs.html" with files=editor.preview_files job_name=editor.preview_job_name metadata=editor.preview_metadata %}
       {% if editor.outline %}
       <ol class="border border-base-300 rounded-md text-sm font-mono">
         {% for line in editor.outline %}

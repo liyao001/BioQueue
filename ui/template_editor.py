@@ -3,18 +3,24 @@ import copy
 import json
 
 from QueueDB.protocol_template import (
+    EXAMPLE_JOB_NAME,
     ProtocolTemplateError,
+    example_inputs,
+    example_text,
     expand_document,
+    metadata_fields,
     outline_document,
 )
 
 
 def blank_template_document():
-    """Starter template for the create page: one sample map calling one block."""
+    """Starter template for the create page: one command that runs for each sample."""
     return {
         "samples": {"group": 1, "name": "rep{{index}}", "fields": {}},
-        "blocks": {
-            "process_sample": {
+        "blocks": {},
+        "pipeline": [
+            {
+                "map": "samples",
                 "steps": [
                     {
                         "software": "echo",
@@ -22,9 +28,6 @@ def blank_template_document():
                     },
                 ],
             },
-        },
-        "pipeline": [
-            {"map": "samples", "steps": [{"call": "process_sample"}]},
         ],
     }
 
@@ -36,9 +39,19 @@ def _path(value):
     return path
 
 
+_FIELD_LABELS = {("samples", "group"): "Files per sample"}
+
+
 def _get(document, path):
-    for key in path:
-        document = document[key]
+    try:
+        for key in path:
+            document = document[key]
+    except (KeyError, IndexError, TypeError) as exc:
+        # The form names an entry the draft no longer has, for example after
+        # Advanced JSON edits or a second tab.
+        raise ProtocolTemplateError(
+            "The editor is out of date with this draft. Reload the page and try again."
+        ) from exc
     return document
 
 
@@ -91,7 +104,11 @@ def read_template_form(form):
             if not isinstance(value, dict):
                 raise ProtocolTemplateError(f"{path[-1]} must be a JSON object.")
         elif prefix == "ti":
-            value = int(value)
+            label = _FIELD_LABELS.get(tuple(path), str(path[-1]))
+            try:
+                value = int(str(value).strip())
+            except ValueError as exc:
+                raise ProtocolTemplateError(f"{label} must be a whole number.") from exc
         elif prefix == "tb":
             value = value == "1"
         _get(document, path[:-1])[path[-1]] = value
@@ -180,7 +197,9 @@ def edit_template_document(document, action, encoded_path="", block_name="", ren
         if action == "add_step":
             items.append({"software": "", "parameter": ""})
         elif action == "add_call":
-            items.append({"call": next(iter(document.get("blocks") or {}), ""), "args": {}})
+            if not document.get("blocks"):
+                raise ProtocolTemplateError("Add a reusable block first, then call it.")
+            items.append({"call": next(iter(document["blocks"])), "args": {}})
         else:
             if path != ["pipeline"]:
                 raise ProtocolTemplateError("Sample maps belong in the pipeline.")
@@ -271,25 +290,40 @@ def _template_tokens(document):
     return sorted(set(tokens), key=str.lower)
 
 
-def _template_preview(document, preview_samples):
-    samples = document.get("samples") if isinstance(document.get("samples"), dict) else {}
+def template_preview(document, preview_samples=2):
+    """Expand a draft with example inputs.
+
+    Returns a dict with ``steps`` (commands shown with example file names and
+    job name), ``outline``, ``error``, ``error_key`` (the editor key of the
+    entry the error belongs to), ``files``, and ``metadata`` (fields the job's
+    sample sheet supplies, shown as ``<name>``).
+    """
+    files, sheet = example_inputs(document, preview_samples)
     try:
-        group = max(1, int(samples.get("group") or 1))
-    except (TypeError, ValueError):
-        group = 1
-    dummy = ";".join("file{}".format(index) for index in range(1, group * preview_samples + 1))
-    try:
-        preview = expand_document(document, dummy, "")
+        steps = expand_document(document, ";".join(files), sheet)
         error = ""
+        error_key = ""
     except ProtocolTemplateError as exc:
-        preview = []
+        steps = []
         error = str(exc)
+        error_key = json.dumps(exc.path) if exc.path else ""
+    for step in steps:
+        step.parameter = example_text(step.parameter, files)
+        step.version_check = example_text(step.version_check, files)
     try:
         outline = outline_document(document)
     except ProtocolTemplateError as exc:
         outline = []
         error = error or str(exc)
-    return preview, outline, error
+    return {
+        "steps": steps,
+        "outline": outline,
+        "error": error,
+        "error_key": error_key,
+        "files": files,
+        "metadata": metadata_fields(document),
+        "job_name": EXAMPLE_JOB_NAME,
+    }
 
 
 def template_editor_context(document, environments, mode="visual", preview_samples=2):
@@ -313,6 +347,10 @@ def template_editor_context(document, environments, mode="visual", preview_sampl
         name: "tpl-block-{}".format(index)
         for index, name in enumerate(document["blocks"], start=1)
     }
+
+    preview = template_preview(document, preview_samples)
+    error_key = preview["error_key"]
+    has_blocks = bool(document["blocks"])
 
     def items_context(items, path, place):
         if not isinstance(items, list):
@@ -345,6 +383,7 @@ def template_editor_context(document, environments, mode="visual", preview_sampl
                 "up": action("up", here), "down": action("down", here), "remove": action("remove", here),
                 "env_input_name": "tf:" + field(here + ["env"]),
                 "env_obj": env_by_name.get(item.get("env") or ""),
+                "error": preview["error"] if error_key and json.dumps(here) == error_key else "",
             }
             if kind == "map":
                 node["children"] = items_context(item.get("steps", []), here + ["steps"], "each")
@@ -357,7 +396,8 @@ def template_editor_context(document, environments, mode="visual", preview_sampl
         return {
             "nodes": nodes,
             "add_step": action("add_step", path),
-            "add_call": action("add_call", path),
+            # A call needs a block to point at. Offer it once a block exists.
+            "add_call": action("add_call", path) if has_blocks else "",
             "add_command_label": labels[place],
             "add_call_label": "Add block call for each sample" if place == "each" else "Add block call",
             "add_map": action("add_map", path) if path == ["pipeline"] else "",
@@ -381,7 +421,6 @@ def template_editor_context(document, environments, mode="visual", preview_sampl
         if env.name not in seen:
             envs.append(env)
             seen.add(env.name)
-    preview, outline, preview_error = _template_preview(document, preview_samples)
     return {"editor": {
         "source": json.dumps(document, indent=2), "mode": mode,
         "blocks": blocks, "block_names": list(document["blocks"]),
@@ -391,9 +430,13 @@ def template_editor_context(document, environments, mode="visual", preview_sampl
         "sample_name": document["samples"].get("name", "rep{{index}}"),
         "sample_field_rows": _pair_rows(document["samples"].get("fields")),
         "sample_fields_path": json.dumps(["samples", "fields"]),
-        "preview": preview,
+        "preview": preview["steps"],
         "preview_samples": preview_samples,
-        "preview_error": preview_error,
-        "outline": outline,
+        "preview_error": preview["error"],
+        "preview_error_key": error_key,
+        "preview_files": preview["files"],
+        "preview_metadata": preview["metadata"],
+        "preview_job_name": preview["job_name"],
+        "outline": preview["outline"],
         "tokens": _template_tokens(document),
     }}
