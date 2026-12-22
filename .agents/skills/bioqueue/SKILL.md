@@ -11,6 +11,8 @@ description: >-
 
 Drive a running BioQueue through `GET` and `POST /api/v1/`. A session cookie is rejected. Full field lists are in [reference.md](reference.md).
 
+Use the `bioqueue api` command when it is installed (`bioqueue api --help`; from a checkout, `pixi run bioqueue api ...` or `python -m BioQueue api ...`). It sends the token, adds an `Idempotency-Key` to every POST, retries dropped connections with the same key, follows pagination with `--all`, and prints JSON to stdout. Each section below names the command; the HTTP request it sends is listed after it, for use with `curl` when the command is not available.
+
 ## Connect
 
 1. Base URL: `BIOQUEUE_URL`, or `http://127.0.0.1:8000`.
@@ -18,12 +20,14 @@ Drive a running BioQueue through `GET` and `POST /api/v1/`. A session cookie is 
 3. If the variable is missing or the response is 401, ask the user to set `BIOQUEUE_TOKEN` locally using the key on **Account** (`/ui/account/`). Keep the key out of chat. Rotate it only if requested.
 4. Check `GET /api/v1/` for supported endpoints. Older servers can lack the management endpoints or batch runner option. Verify the batch description before relying on runner selection.
 
-Pass the token with an environment variable in the header. Do not write it into the repo, a job comment, or a command that gets committed.
+Pass the token with an environment variable in the header. Do not write it into the repo, a job comment, or a command that gets committed. `bioqueue api` reads `BIOQUEUE_TOKEN`, or the file named by `BIOQUEUE_TOKEN_FILE`, and has no token option.
+
+`bioqueue api` exit status: 0 success, 1 the request failed (the error JSON is on stderr), 2 bad arguments, 3 partial (a batch with failed rows, or `wait` saw a job fail or stop), 4 `wait` timed out. Run `bioqueue api info` to check the connection and the server's endpoints.
 
 ## Choose a workspace and runner
 
-- Look up the exact names with `GET /api/v1/workspaces/` and `GET /api/v1/runners/`. Use numeric IDs when names are ambiguous. A runner name must match exactly.
-- For a requested new workspace, send `POST /api/v1/workspaces/` with `{"name":"benchmark","description":"Comparison runs"}`. Use the returned `workspace.id` for submissions. A duplicate name returns 409. Check the existing workspace before reusing it.
+- Look up the exact names with `bioqueue api workspaces` and `bioqueue api runners` (`GET /api/v1/workspaces/`, `GET /api/v1/runners/`). Use numeric IDs when names are ambiguous. A runner name must match exactly.
+- For a requested new workspace, run `bioqueue api create-workspace benchmark --description "Comparison runs"`, or send `POST /api/v1/workspaces/` with `{"name":"benchmark","description":"Comparison runs"}`. Use the returned `workspace.id` for submissions. A duplicate name returns 409. Check the existing workspace before reusing it.
 - When the user names a runner, set `runner` at creation and verify the resulting assignment. A worker bound to a runner can leave unassigned jobs waiting.
 
 ## Submit one job
@@ -32,6 +36,13 @@ Pass the token with an environment variable in the header. Do not write it into 
 2. If the protocol does not exist, create it with the steps in **Create a protocol**. Importing the same name again is an error.
 3. `POST /api/v1/jobs/` with `job_name`, `protocol`, and the inputs. Optional: `parameter`, `input_file`, `workspace`, `comments`, `is_gpu_job`, `array_setting`, `sample_sheet`, `runner`. Unknown fields are a 400.
 4. Send `Idempotency-Key` on every POST, including changes to existing jobs. Use a stable key for that logical run, such as `liver-rep1`. Retry a lost response with the **same key and the same body**. The first response is returned again, including its job id. A different body with that key is 409; choose a new key only when the request itself changed. A 409 that says the key is in progress means the first request is still running: wait, then retry the same request. An abandoned claim can be retried after two minutes.
+
+```bash
+bioqueue api submit --name liver_rep1 --protocol trim-reads --input sample.fq \
+  --parameter "threads=8;" --workspace 42 --runner lab-node --key liver-rep1
+```
+
+`--key` is the idempotency key; without it the command makes a new one for each call, so repeating the command creates another job. Other options: `--comments`, `--array`, `--gpu`, and `--sample-sheet` (JSON text or `@sheet.json`).
 
 `parameter` is `name=value;` repeated, for example `threads=8;`. `sample_sheet` is only valid on a protocol that has a template; its shape is in [reference.md](reference.md). `job_name` is at most 100 characters.
 
@@ -43,7 +54,7 @@ Import creates a protocol. There is no edit endpoint, and a second import of the
 
 1. `GET /api/v1/protocols/`. When one is close, `GET /api/v1/protocols/<id>/` and start from that document.
 2. Use a **step protocol** (`step`) for one ordered command list. Use a **template** (`samples`, `blocks`, `pipeline`) when the same commands run once per sample and a later command sees every sample.
-3. `POST /api/v1/protocols/import/` with `Idempotency-Key`. Send the document, or `{"protocol": <document>}`.
+3. `bioqueue api import trim-reads.json --key import-trim-reads` (`POST /api/v1/protocols/import/` with `Idempotency-Key`). Send the document, or `{"protocol": <document>}`. `bioqueue api protocol <id>` prints a stored document to start from.
 4. On 201 the protocol exists. `missing_references` names tokens that will not become paths, because this account has no reference of that name. `unchanged_environments` names recipes that were left as already stored. To change a protocol, import a new name.
 
 The worker runs `software`, a space, then `parameter`. Leave placeholders in `parameter`. A step with an empty `software` is dropped, so check the saved document with `GET /api/v1/protocols/<id>/`. A template rejects a missing software name. Import stores `software`, `parameter`, `step_order`, `env`, and `version_check`. On a `step` list it ignores `force_local` and `gpu_step`; a template step keeps them. `env` must name an environment that exists, or one created by the document's `environment` object. Import stores that recipe and does not run it. The `reference` object does not create reference files. `{{Script:…}}` and `{{Asset:…}}` need files already attached on the Protocols page; this API cannot upload them.
@@ -72,6 +83,8 @@ Send `POST /api/v1/jobs/batch/` with a JSON body. The optional `workspace` and `
 {"workspace":42,"runner":"lab-node","compact":true,"tsv":"7\trun-01\tinput-a.tsv\tthreads=4;\n7\trun-02\tinput-b.tsv\tthreads=4;"}
 ```
 
+With the command, put the rows in a file and run `bioqueue api batch rows.tsv --workspace 42 --runner lab-node --compact --key batch-01`. It exits 3 on a 207.
+
 Supply tab-separated values in this order without a header.
 
 ```text
@@ -89,6 +102,8 @@ protocol_id	job_name	input_file	parameter	array_setting	is_gpu
 
 Use the job ID. Writes require ownership or staff access. A locked job returns 409. A shared read grant does not allow changes.
 
+The commands are `bioqueue api edit <id> --parameter "threads=8;"` (also `--input`, `--comments`, `--array`, `--sample-sheet`; `""` clears), `rerun <id> --mode resume [--from-step 2]`, `rename <id> run-01 --dry-run`, `set-runner <id> lab-node`, and `set-workspace <id> 42` (`--clear` removes either). `rerun --mode clean` also needs `--yes`; add it only after the user authorizes deleting the results.
+
 - To change parameters or inputs, send `POST /api/v1/jobs/<id>/edit/` with only the fields to change, for example `{"parameter":"threads=8;genome=hg38;"}`. The value replaces the whole field, so start from the current `parameter` in `GET /api/v1/jobs/<id>/` and change the one entry. You can also send `input_file`, `comments`, `array_setting`, and `sample_sheet`. `changed` lists the fields whose value changed. A running job or one waiting for resources returns 409. An edit does not run the job again, and a finished job keeps the results of its earlier settings.
 - To run a finished, failed, or interrupted job again, send `POST /api/v1/jobs/<id>/rerun/` with a `mode`:
   - `{"mode":"resume"}` continues a failed or interrupted job from the step where it stopped. `{"mode":"resume","from_step":2}` restarts from an earlier step (0-based). A later step than the current one is lowered to the current step. Check `resume` in the response.
@@ -101,9 +116,11 @@ Use the job ID. Writes require ownership or staff access. A locked job returns 4
 
 ## Wait, then read the outcome
 
-For many jobs, use `GET /api/v1/jobs/summary/?workspace=42`. It returns a total and counts grouped by status and runner for the entire filtered selection. Check for unexpected runner IDs. Use `GET /api/v1/jobs/?workspace=42&status=-3` to inspect failures.
+`bioqueue api wait 41 42 43` polls until every job finishes, fails, or is interrupted, reports each status change on stderr, and prints the final records. Add `--timeout 3600` to stop waiting; the jobs keep running.
 
-To check one output across jobs, request `GET /api/v1/jobs/files/?workspace=42&name=results.csv&page_size=100`. Follow `has_next` by incrementing `page`. Match by job ID and check `exists` and `size` before reusing an output. A zero-byte file can exist.
+For many jobs, use `bioqueue api summary --workspace 42` (`GET /api/v1/jobs/summary/?workspace=42`). It returns a total and counts grouped by status and runner for the entire filtered selection. Check for unexpected runner IDs. Use `bioqueue api jobs --workspace 42 --status -3 --all` (`GET /api/v1/jobs/?workspace=42&status=-3`) to inspect failures.
+
+To check one output across jobs, run `bioqueue api check-file results.csv --workspace 42 --all`, or request `GET /api/v1/jobs/files/?workspace=42&name=results.csv&page_size=100` and follow `has_next` by incrementing `page`. Match by job ID and check `exists` and `size` before reusing an output. A zero-byte file can exist.
 
 Poll `GET /api/v1/jobs/<id>/` every few seconds. Stop on a terminal `status`:
 
@@ -116,9 +133,9 @@ Poll `GET /api/v1/jobs/<id>/` every few seconds. Stop on a terminal `status`:
 | -3 | Failed | Read both logs |
 | 2 | Interrupted | Read both logs |
 
-Logs: `GET /api/v1/jobs/<id>/logs/?kind=stdout` and `kind=stderr`. `text` is chronological. When `truncated` is true, `text` is the tail.
+Logs: `bioqueue api logs <id>` and `bioqueue api logs <id> --stderr` print the text (`GET /api/v1/jobs/<id>/logs/?kind=stdout` and `kind=stderr`). `text` is chronological. When `truncated` is true, `text` is the tail.
 
-Files: `GET /api/v1/jobs/<id>/files/`, then `GET .../files/download/?name=` with the relative `name` from that list. Do not send absolute paths or `..`.
+Files: `bioqueue api files <id> --all`, then `bioqueue api download <id> reports/scores.csv -o scores.csv` (`GET /api/v1/jobs/<id>/files/`, then `GET .../files/download/?name=`) with the relative `name` from that list. `download` does not overwrite a file unless given `--force`. Do not send absolute paths or `..`.
 
 `scope=all` on the job list includes jobs shared with this account. The default list is the account's own jobs.
 
@@ -130,8 +147,10 @@ Put the upstream file in `input_file`:
 {{History:JOBID-relative/name}}
 ```
 
-BioQueue waits until that job succeeds. `GET /api/v1/jobs/<id>/dag/?up=1&down=1` returns the jobs this run depends on and the jobs built from it.
+BioQueue waits until that job succeeds. `bioqueue api dag <id> --up 1 --down 1` (`GET /api/v1/jobs/<id>/dag/?up=1&down=1`) returns the jobs this run depends on and the jobs built from it.
 
 ## When a call fails
 
-The body is `{"error": "..."}` with an HTTP 4xx. Fix the request the message names. A 404 means the job or protocol is missing or belongs to another account. A 500 that mentions `api_idempotency` means this install has not applied the migration (`python manage.py migrate`).
+The body is `{"error": "..."}` with an HTTP 4xx. `bioqueue api` prints it on stderr with `status` and exits 1. Fix the request the message names. When a POST failed without a response, the error includes `idempotency_key`: run the same command again with `--key <that key>` to get the first result instead of acting twice.
+
+For an endpoint without its own command, use `bioqueue api get <path> [-Q name=value] [--all]` or `bioqueue api post <path> -d '<json>' --key <key>` (`-d @body.json` reads a file). A 404 means the job or protocol is missing or belongs to another account. A 500 that mentions `api_idempotency` means this install has not applied the migration (`python manage.py migrate`).

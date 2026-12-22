@@ -102,6 +102,8 @@ The [BioQueue skill](.agents/skills/bioqueue/SKILL.md) explains how to submit jo
 
 Set `BIOQUEUE_URL` to your server address and `BIOQUEUE_TOKEN` to the API key from **Account** in the agent's environment. Keep the token out of version control.
 
+The same variables drive `bioqueue api`, a command-line client for that API. For example, `bioqueue api jobs --status -3 --all` lists failed jobs, `bioqueue api wait 41 42` waits for two jobs, and `bioqueue api logs 41 --stderr` prints a log. `bioqueue api --help` lists the commands.
+
 ## Going further
 
 - **Cluster submission**: set the cluster type and resources in `config/custom.conf`; the worker then submits steps to the scheduler instead of running them locally.

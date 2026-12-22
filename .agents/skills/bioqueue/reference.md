@@ -226,6 +226,34 @@ Longer template rules are in `docs/protocol-templates.md`.
 
 `Idempotency-Key` is at most 200 characters. The stored response is replayed with header `Idempotency-Replayed: true`. The same key is scoped to the signed-in account and includes the path and body. A key still in progress is 409. After two minutes an unfinished claim can be retried with the same body.
 
+## Command line
+
+`bioqueue api` wraps these endpoints. It reads `BIOQUEUE_URL` (or `--url`) and `BIOQUEUE_TOKEN` (or `BIOQUEUE_TOKEN_FILE`). A value written `@path` is read from that file and `-` from stdin. A purely numeric workspace, runner, or protocol is sent as an id.
+
+| Command | Request |
+| --- | --- |
+| `info` | `GET /api/v1/` |
+| `jobs [filters] [--page N] [--page-size N] [--all]` | `GET /api/v1/jobs/` |
+| `job ID` | `GET /api/v1/jobs/<id>/` |
+| `summary [filters]` | `GET /api/v1/jobs/summary/` |
+| `check-file NAME [filters] [--all]` | `GET /api/v1/jobs/files/?name=` |
+| `submit --name --protocol [--input] [--parameter] [--workspace] [--runner] [--comments] [--array] [--sample-sheet] [--gpu]` | `POST /api/v1/jobs/` |
+| `batch FILE [--workspace] [--runner] [--compact]` | `POST /api/v1/jobs/batch/` |
+| `edit ID [--parameter] [--input] [--comments] [--array] [--sample-sheet]` | `POST /api/v1/jobs/<id>/edit/` |
+| `rerun ID --mode resume\|insitu\|clean [--from-step N] [--yes]` | `POST /api/v1/jobs/<id>/rerun/` |
+| `rename ID NEW_NAME [--dry-run]` | `POST /api/v1/jobs/<id>/rename/` |
+| `set-runner ID (RUNNER\|--clear)`, `set-workspace ID (WORKSPACE\|--clear)` | `POST /api/v1/jobs/<id>/runner/`, `.../workspace/` |
+| `logs ID [--stderr] [--json]` | `GET /api/v1/jobs/<id>/logs/` |
+| `files ID [-q TEXT] [--sort] [--order] [--limit N] [--all]` | `GET /api/v1/jobs/<id>/files/` |
+| `download ID NAME [-o PATH\|-] [--force]` | `GET /api/v1/jobs/<id>/files/download/` |
+| `dag ID [--up N] [--down N] [--max-nodes N]` | `GET /api/v1/jobs/<id>/dag/` |
+| `protocols`, `protocol ID`, `import FILE` | `GET /api/v1/protocols/`, `.../<id>/`, `POST .../import/` |
+| `workspaces`, `create-workspace NAME [--description]`, `runners` | `GET`/`POST /api/v1/workspaces/`, `GET /api/v1/runners/` |
+| `wait ID... [--interval S] [--timeout S] [--quiet]` | Polls `GET /api/v1/jobs/<id>/` |
+| `get PATH [-Q NAME=VALUE] [--all]`, `post PATH [-d JSON] [--key KEY]` | Any path under `/api/v1/` |
+
+Filters are `--status`, `--workspace`, `--protocol`, `-q/--search`, `--job-name`, and `--scope`. Every POST command takes `--key`; without it a new key is made per call and reused only for that call's retries. `--all` merges every page into one list and drops the paging fields. Exit status is 0 success, 1 failure, 2 bad arguments, 3 partial, 4 `wait` timeout. Dropped connections and 502/503/504 are retried `--retries` times (default 3), and a 409 for a key still in progress is waited out.
+
 ## Shell
 
 ```bash
