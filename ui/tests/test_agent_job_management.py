@@ -1,10 +1,20 @@
+import json
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
 from django.urls import reverse
 
-from QueueDB.models import Audition, CrossAccess, Job, JobStatus, Profile, Slave, Workspace
+from QueueDB.models import (
+    Audition,
+    CrossAccess,
+    Job,
+    JobStatus,
+    Profile,
+    ProtocolList,
+    Slave,
+    Workspace,
+)
 from ui import services
 
 from . import Ui3TestCase
@@ -172,3 +182,196 @@ class AgentJobManagementTests(Ui3TestCase):
             link = self.client.get(url, {"name": "link"}).json()["jobs"][0]
             self.assertFalse(link["exists"])
             self.assertIsNone(link["size"])
+
+
+def edits(job):
+    return Audition.objects.filter(related_job=job).exclude(operation="Created a new job")
+
+
+class AgentJobEditTests(Ui3TestCase):
+    def setUp(self):
+        super().setUp()
+        token = Profile.objects.get(user=self.user).api_key
+        self.client.defaults["HTTP_AUTHORIZATION"] = "Bearer " + token
+
+    def post(self, job, data, key=None):
+        headers = {"HTTP_IDEMPOTENCY_KEY": key} if key else {}
+        url = reverse("agent_api:job_edit", args=[job.pk])
+        return self.client.post(url, data=data, content_type="application/json", **headers)
+
+    def template_protocol(self):
+        return ProtocolList.objects.create(
+            name="sample-tpl",
+            user=self.user,
+            ver="tpl",
+            template=json.dumps({
+                "samples": {"group": 1},
+                "pipeline": [{
+                    "map": "samples",
+                    "steps": [{"software": "echo", "parameter": "{{sample.name}}"}],
+                }],
+            }),
+        )
+
+    def test_edit_changes_only_supplied_fields_and_audits_them(self):
+        job = self.make_job(parameter="threads=4;", comments="keep", audit=0)
+        self.assertEqual(self.client.get(reverse("agent_api:job_edit", args=[job.pk])).status_code, 405)
+        body = {"parameter": "threads=8;", "input_file": "b.fq", "array_setting": " 1-4 "}
+        response = self.post(job, body, "edit-1")
+        self.assertEqual(response.status_code, 200, response.content)
+        data = response.json()
+        self.assertEqual(data["changed"], ["parameter", "input_file", "array_setting"])
+        self.assertEqual(data["job"]["parameter"], "threads=8;")
+        self.assertEqual(data["job"]["comments"], "keep")
+        replay = self.post(job, body, "edit-1")
+        self.assertEqual(replay["Idempotency-Replayed"], "true")
+        job.refresh_from_db()
+        self.assertEqual((job.parameter, job.input_file, job.array_setting), ("threads=8;", "b.fq", "1-4"))
+        self.assertEqual(job.audit, 1)
+        row = Audition.objects.get(related_job=job, operation="Changed parameters")
+        self.assertEqual((row.prev_par, row.new_par), ("threads=4;", "threads=8;"))
+        self.assertEqual(edits(job).count(), 3)
+
+        unchanged = self.post(job, {"parameter": "threads=8;"})
+        self.assertEqual(unchanged.json()["changed"], [])
+        self.assertEqual(edits(job).count(), 3)
+        cleared = self.post(job, {"comments": None, "array_setting": ""}).json()
+        self.assertEqual(cleared["changed"], ["comments", "array_setting"])
+        job.refresh_from_db()
+        self.assertEqual(job.comments, "")
+        self.assertIsNone(job.array_setting)
+
+    def test_edit_validation(self):
+        job = self.make_job()
+        for invalid in ({}, {"job_name": "x"}, {"parameter": 3}, {"array_setting": "1" * 101}, {"sample_sheet": "[]"}):
+            response = self.post(job, invalid)
+            self.assertEqual(response.status_code, 400, invalid)
+            self.assertIn("error", response.json())
+        job.refresh_from_db()
+        self.assertEqual(job.parameter, "threads=4")
+        self.assertFalse(edits(job).exists())
+
+    def test_edit_revalidates_template_expansion(self):
+        job = self.make_job(protocol=self.template_protocol(), sample_sheet='[{"name": "rep1"}]', status=JobStatus.FINISHED, audit=0)
+        self.assertEqual(self.post(job, {"sample_sheet": "not json"}).status_code, 400)
+        response = self.post(job, {"sample_sheet": '[{"name": "treated"}]'})
+        self.assertEqual(response.status_code, 200, response.content)
+        job.refresh_from_db()
+        self.assertEqual(job.sample_sheet, '[{"name": "treated"}]')
+        self.assertEqual(job.audit, 1)
+
+    def test_edit_checks_ownership_lock_and_worker_state(self):
+        other = self.make_job(user=self.other)
+        CrossAccess.objects.create(user=self.other, grantee=self.user, allow_read=1)
+        self.assertEqual(self.post(other, {"parameter": "x"}).status_code, 404)
+        self.assertEqual(self.post(self.make_job(locked=1), {"parameter": "x"}).status_code, 409)
+        for status in (JobStatus.RUNNING, JobStatus.RESOURCELOCK):
+            job = self.make_job(status=status)
+            self.assertEqual(self.post(job, {"parameter": "x"}).status_code, 409)
+            job.refresh_from_db()
+            self.assertEqual(job.parameter, "threads=4")
+        # A worker claims the job after the view loaded it.
+        job = self.make_job()
+        stale = services.get_writable_job(self.user, job.pk)
+        Job.objects.filter(pk=job.pk).update(status=JobStatus.RUNNING)
+        with self.assertRaises(services.JobEditConflict):
+            services.update_job_fields(stale, {"parameter": "x"}, refuse_live=True)
+        job.refresh_from_db()
+        self.assertEqual((job.parameter, job.status), ("threads=4", JobStatus.RUNNING))
+        self.assertFalse(edits(job).exists())
+
+    def test_edit_is_listed_and_requires_a_token(self):
+        doc = self.client.get(reverse("agent_api:index")).json()
+        self.assertIn(("POST", "/api/v1/jobs/<id>/edit/"), {(e["method"], e["path"]) for e in doc["endpoints"]})
+        self.client.defaults.clear()
+        self.assertEqual(self.post(self.make_job(), {"parameter": "x"}).status_code, 401)
+
+
+class AgentJobRerunTests(Ui3TestCase):
+    def setUp(self):
+        super().setUp()
+        token = Profile.objects.get(user=self.user).api_key
+        self.client.defaults["HTTP_AUTHORIZATION"] = "Bearer " + token
+        for order in range(3):
+            services.create_step(self.protocol, "echo", "step{}".format(order), order)
+
+    def post(self, job, data, key=None):
+        headers = {"HTTP_IDEMPOTENCY_KEY": key} if key else {}
+        url = reverse("agent_api:job_rerun", args=[job.pk])
+        return self.client.post(url, data=data, content_type="application/json", **headers)
+
+    def test_clean_rerun_deletes_results_and_insitu_keeps_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for mode, kept in (("clean", False), ("insitu", True)):
+                job = self.make_job(status=JobStatus.FINISHED, resume=2, run_dir=tmp, result=mode)
+                folder = Path(tmp) / str(self.user.id) / mode
+                folder.mkdir(parents=True)
+                (folder / "out.txt").write_text("x")
+                response = self.post(job, {"mode": mode}, "rerun-" + mode)
+                self.assertEqual(response.status_code, 200, response.content)
+                data = response.json()
+                self.assertEqual((data["mode"], data["resume"]), (mode, 0))
+                self.assertEqual(data["job"]["status"], JobStatus.WAITING)
+                self.assertEqual(folder.exists(), kept)
+                job.refresh_from_db()
+                self.assertEqual(job.insitu, 1 if kept else 0)
+                self.assertTrue(Audition.objects.filter(related_job=job, operation="Reran").exists())
+                # A replay returns the receipt without queueing or deleting again.
+                replay = self.post(job, {"mode": mode}, "rerun-" + mode)
+                self.assertEqual(replay["Idempotency-Replayed"], "true")
+                self.assertEqual(Audition.objects.filter(related_job=job, operation="Reran").count(), 1)
+
+    def test_resume_from_current_or_earlier_step(self):
+        job = self.make_job(status=JobStatus.WRONG, resume=2)
+        response = self.post(job, {"mode": "resume"})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["resume"], 2)
+        Job.objects.filter(pk=job.pk).update(status=JobStatus.INTERRUPTED)
+        self.assertEqual(self.post(job, {"mode": "resume", "from_step": 1}).json()["resume"], 1)
+        Job.objects.filter(pk=job.pk).update(status=JobStatus.FINISHED, resume=1)
+        self.assertEqual(self.post(job, {"mode": "resume"}).status_code, 409)
+        # A step past the current one is lowered to the current step.
+        self.assertEqual(self.post(job, {"mode": "resume", "from_step": 9}).json()["resume"], 1)
+        job.refresh_from_db()
+        self.assertEqual(job.status, JobStatus.WAITING)
+
+    def test_rerun_validation(self):
+        job = self.make_job(status=JobStatus.FINISHED)
+        invalid = (
+            {},
+            {"mode": "fresh"},
+            {"mode": 1},
+            {"mode": "resume", "from_step": -1},
+            {"mode": "resume", "from_step": True},
+            {"mode": "resume", "from_step": "1"},
+            {"mode": "clean", "from_step": 0},
+            {"mode": "clean", "extra": 1},
+        )
+        for body in invalid:
+            self.assertEqual(self.post(job, body).status_code, 400, body)
+        job.refresh_from_db()
+        self.assertEqual(job.status, JobStatus.FINISHED)
+
+    def test_rerun_refuses_live_queued_locked_and_shared_jobs(self):
+        other = self.make_job(user=self.other, status=JobStatus.FINISHED)
+        CrossAccess.objects.create(user=self.other, grantee=self.user, allow_read=1)
+        self.assertEqual(self.post(other, {"mode": "insitu"}).status_code, 404)
+        locked = self.make_job(status=JobStatus.FINISHED, locked=1)
+        self.assertEqual(self.post(locked, {"mode": "insitu"}).status_code, 409)
+        for status in (JobStatus.RUNNING, JobStatus.RESOURCELOCK, JobStatus.WAITING):
+            job = self.make_job(status=status, resume=1)
+            for mode in services.REQUEUE_MODES:
+                self.assertEqual(self.post(job, {"mode": mode}).status_code, 409, (status, mode))
+            job.refresh_from_db()
+            self.assertEqual((job.status, job.resume), (status, 1))
+        parent = self.make_job(status=JobStatus.WRONG, is_executable=0)
+        self.make_job(parent_job=parent, status=JobStatus.RUNNING)
+        response = self.post(parent, {"mode": "insitu"})
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("array task", response.json()["error"])
+
+    def test_rerun_is_listed_and_requires_a_token(self):
+        doc = self.client.get(reverse("agent_api:index")).json()
+        self.assertIn(("POST", "/api/v1/jobs/<id>/rerun/"), {(e["method"], e["path"]) for e in doc["endpoints"]})
+        self.client.defaults.clear()
+        self.assertEqual(self.post(self.make_job(status=JobStatus.FINISHED), {"mode": "insitu"}).status_code, 401)

@@ -633,10 +633,10 @@ def job_rerun(request, pk):
     if job.locked:
         return _bad(request, "This job is locked, please unlock first.")
     insitu = bool(int_or_none(request.POST.get("insitu")) or 0)
-    if not insitu:
-        services.maybe_delete_job_files(job)
-    job.rerun_job(insitu=insitu)
-    job.refresh_from_db()
+    try:
+        services.requeue_job(job, "insitu" if insitu else "clean")
+    except services.JobActionError as exc:
+        return _bad(request, str(exc))
     return _refresh_or_row(request, job, "Job #{} queued to rerun.".format(job.id))
 
 
@@ -814,17 +814,13 @@ def job_resume(request, pk):
     if request.POST.get("from_failed") == "1":
         if job.status not in (JobStatus.WRONG, JobStatus.INTERRUPTED):
             return _bad(request, "Resume from the current step is only for failed or interrupted jobs.")
-        try:
-            services.resume_job_from(job, rollback_to=None)
-        except services.JobActionError as exc:
-            return _bad(request, str(exc))
+        rollback = None
     else:
-        rollback = int_or_none(request.POST.get("rollback_to")) or 0
-        try:
-            services.resume_job_from(job, rollback_to=rollback)
-        except services.JobActionError as exc:
-            return _bad(request, str(exc))
-    job.refresh_from_db()
+        rollback = max(int_or_none(request.POST.get("rollback_to")) or 0, 0)
+    try:
+        services.requeue_job(job, "resume", from_step=rollback)
+    except services.JobActionError as exc:
+        return _bad(request, str(exc))
     if is_htmx(request):
         ctx = _job_list_context(request)
         response = render(request, "ui3/jobs/_results.html", ctx)
@@ -884,34 +880,12 @@ def job_edit_field(request, pk, field):
             },
         )
     value = request.POST.get("value") or ""
-    if field == "sample_sheet":
-        try:
-            value = services.prepare_sample_sheet(job.protocol, job.input_file or "", value)
-        except services.ProtocolTemplateError as exc:
-            return _bad(request, str(exc))
-        changed = (job.sample_sheet or "") != value
-        job.sample_sheet = value
-        update_fields = ["sample_sheet"]
-        # A finished, failed, or interrupted job already ran with the previous
-        # samples. Flag it the same way a parameter or input edit does.
-        if changed and job.status in (JobStatus.FINISHED, JobStatus.WRONG, JobStatus.INTERRUPTED):
-            job.audit = 1
-            update_fields.append("audit")
-        job.save(update_fields=update_fields)
-        services.audit_operation(job, "Changed sample sheet", comment=value)
-    elif field == "parameter":
-        job.update_parameter(value)
-    elif field == "input_file":
-        job.update_inputs(value)
-    elif field == "array_setting":
-        setting = value.strip()
-        if len(setting) > 100:
-            return _bad(request, "Array setting is too long (max 100 characters).")
-        job.array_setting = setting or None
-        job.save(update_fields=["array_setting"])
-        services.audit_operation(job, "Changed array setting", comment=job.array_setting or "")
-    else:
-        job.update_comments(value)
+    try:
+        services.update_job_fields(job, {attr: value})
+    except (services.JobEditError, services.ProtocolTemplateError) as exc:
+        return _bad(request, str(exc))
+    except services.JobEditConflict:
+        return _bad(request, "This job is locked, please unlock first.")
     job.refresh_from_db()
     if is_htmx(request):
         ctx = _job_list_context(request)
@@ -1086,6 +1060,7 @@ def job_bulk(request):
     done = 0
     skipped_locked = 0
     skipped_live = 0
+    skipped_queued = 0
     skipped_other = 0
     for pk in ids:
         job = services.get_writable_job(request.user, pk)
@@ -1099,13 +1074,19 @@ def job_bulk(request):
             if action == "terminate":
                 job.terminate_job()
                 done += 1
-            elif action == "rerun_clean":
-                services.maybe_delete_job_files(job)
-                job.rerun_job(insitu=0)
-                done += 1
-            elif action == "rerun_insitu":
-                job.rerun_job(insitu=1)
-                done += 1
+            elif action in ("rerun_clean", "rerun_insitu"):
+                try:
+                    services.requeue_job(job, "clean" if action == "rerun_clean" else "insitu")
+                    done += 1
+                except services.JobActionError as exc:
+                    if exc.code == "locked":
+                        skipped_locked += 1
+                    elif exc.code == "live":
+                        skipped_live += 1
+                    elif exc.code == "queued":
+                        skipped_queued += 1
+                    else:
+                        skipped_other += 1
             elif action == "delete":
                 try:
                     if services.delete_job(job):
@@ -1140,6 +1121,8 @@ def job_bulk(request):
         parts.append("Skipped {} locked.".format(skipped_locked))
     if skipped_live:
         parts.append("Skipped {} still active.".format(skipped_live))
+    if skipped_queued:
+        parts.append("Skipped {} already waiting.".format(skipped_queued))
     if skipped_other:
         parts.append("Skipped {} other.".format(skipped_other))
     message = " ".join(parts)

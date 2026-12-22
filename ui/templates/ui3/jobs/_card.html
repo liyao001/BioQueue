@@ -252,7 +252,7 @@
               hx-target="#job-results" hx-swap="outerHTML"
               hx-confirm="Terminate job #{{ job.id }}?"><i class="fa-solid fa-stop"></i></button>
       {% endif %}
-      {% if job.status < 1 or job.status == 2 %}
+      {% if job.status == -3 or job.status == -1 or job.status == 2 %}
       <button type="button" class="icon-btn"
               title="{% if job.locked %}Locked — unlock to rerun{% else %}Rerun (clean){% endif %}"
               {% if job.locked %}disabled{% endif %}

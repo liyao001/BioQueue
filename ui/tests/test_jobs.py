@@ -1218,7 +1218,7 @@ class JobTests(Ui3TestCase):
         self.assertEqual(response.status_code, 403)
 
     def test_post_refresh_preserves_filters_via_hx_current_url(self):
-        keep = self.make_job(job_name="keep-alpha")
+        keep = self.make_job(job_name="keep-alpha", status=JobStatus.FINISHED)
         self.make_job(job_name="drop-beta")
         self.login()
         response = self.client.post(
@@ -1304,6 +1304,45 @@ class JobTests(Ui3TestCase):
         self.assertEqual(dependents.status_code, 200)
         self.assertContains(dependents, str(dep.id))
         self.assertContains(dependents, "ui-overlay")
+
+    def test_rerun_and_resume_refuse_jobs_a_worker_may_hold(self):
+        self.login()
+        for status in (JobStatus.WAITING, JobStatus.RUNNING, JobStatus.RESOURCELOCK):
+            job = self.make_job(job_name="busy-{}".format(int(status)), status=status, resume=1)
+            for url, data in (
+                (reverse("ui3:job_rerun", args=[job.id]), {}),
+                (reverse("ui3:job_rerun", args=[job.id]), {"insitu": "1"}),
+                (reverse("ui3:job_resume", args=[job.id]), {"rollback_to": "0"}),
+            ):
+                response = self.client.post(url, data, HTTP_HX_REQUEST="true")
+                self.assertEqual(response.status_code, 400, (status, url, data))
+            job.refresh_from_db()
+            self.assertEqual((job.status, job.resume), (status, 1))
+            page = self.client.get(reverse("ui3:jobs"), {"q": job.job_name})
+            self.assertNotContains(page, reverse("ui3:job_rerun", args=[job.id]))
+        parent = self.make_job(job_name="busy-array", is_executable=0, status=JobStatus.WRONG)
+        self.make_job(job_name="busy-task", parent_job=parent, status=JobStatus.RUNNING)
+        response = self.client.post(reverse("ui3:job_rerun", args=[parent.id]), HTTP_HX_REQUEST="true")
+        self.assertEqual(response.status_code, 400)
+
+    def test_bulk_rerun_skips_active_and_waiting_jobs(self):
+        finished = self.make_job(status=JobStatus.FINISHED, job_name="bulk-done")
+        running = self.make_job(status=JobStatus.RUNNING, job_name="bulk-running")
+        waiting = self.make_job(status=JobStatus.WAITING, job_name="bulk-waiting", resume=1)
+        self.login()
+        response = self.client.post(
+            reverse("ui3:job_bulk"),
+            {"action": "rerun_insitu", "ids": "{},{},{}".format(finished.id, running.id, waiting.id)},
+            HTTP_HX_REQUEST="true",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Bulk rerun_insitu: 1 job(s). Skipped 1 still active. Skipped 1 already waiting.")
+        finished.refresh_from_db()
+        running.refresh_from_db()
+        waiting.refresh_from_db()
+        self.assertEqual(finished.status, JobStatus.WAITING)
+        self.assertEqual(running.status, JobStatus.RUNNING)
+        self.assertEqual(waiting.resume, 1)
 
     def test_bulk_terminate(self):
         a = self.make_job(status=JobStatus.RUNNING, job_name="bulk-a")
