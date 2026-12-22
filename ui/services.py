@@ -632,6 +632,100 @@ def rename_job(job, new_name, dry_run=False):
     return result
 
 
+EDITABLE_JOB_FIELDS = ("parameter", "input_file", "comments", "array_setting", "sample_sheet")
+_JOB_EDIT_OPERATIONS = {
+    "parameter": "Changed parameters",
+    "input_file": "Changed inputs",
+    "comments": "Changed comments",
+    "array_setting": "Changed array setting",
+    "sample_sheet": "Changed sample sheet",
+}
+
+
+# Parameters and inputs already have their own before/after columns.
+_JOB_EDIT_NOTE_FIELDS = ("comments", "array_setting", "sample_sheet")
+
+
+class JobEditError(ValueError):
+    """An edit the caller can fix by changing the values."""
+
+
+class JobEditConflict(ValueError):
+    """The job's lock or worker state no longer allows the edit."""
+
+
+@transaction.atomic
+def update_job_fields(job, changes, *, refuse_live=False):
+    """Apply edits to EDITABLE_JOB_FIELDS in one write and audit each change.
+
+    The write is conditional on the job still being unlocked (and, with
+    refuse_live, not held by a worker), so a stale copy never overwrites a
+    status the worker set. Parameter and input edits flag the job for audit; a
+    sample sheet edit does so only when the job already ran. Returns the names
+    of fields whose value changed. ``job`` is refreshed.
+    """
+    unknown = sorted(set(changes) - set(EDITABLE_JOB_FIELDS))
+    if unknown:
+        raise JobEditError("Unknown fields: {}.".format(", ".join(unknown)))
+    values = {}
+    for field, value in changes.items():
+        if value is None:
+            value = ""
+        if not isinstance(value, str):
+            raise JobEditError("{} must be a string.".format(field))
+        values[field] = value
+    if "array_setting" in values:
+        setting = values["array_setting"].strip()
+        if len(setting) > 100:
+            raise JobEditError("Array setting is too long (max 100 characters).")
+        values["array_setting"] = setting or None
+    template = (getattr(job.protocol, "template", None) or "").strip() if job.protocol_id else ""
+    if values.get("sample_sheet", "").strip() and not template:
+        raise JobEditError("sample_sheet applies to a protocol template. This protocol has no template.")
+    if "sample_sheet" in values or ("input_file" in values and template):
+        input_file = values.get("input_file", job.input_file or "")
+        sheet = values.get("sample_sheet", job.sample_sheet or "")
+        # Raises ProtocolTemplateError when the samples do not expand.
+        values["sample_sheet"] = prepare_sample_sheet(job.protocol, input_file, sheet)
+
+    def current(row, field):
+        value = getattr(row, field)
+        return value if field == "array_setting" else (value or "")
+
+    changed = [field for field in EDITABLE_JOB_FIELDS if field in values and current(job, field) != values[field]]
+    if not changed:
+        job.refresh_from_db()
+        return []
+    update = {field: values[field] for field in changed}
+    ran = job.status in (JobStatus.FINISHED, JobStatus.WRONG, JobStatus.INTERRUPTED)
+    if "parameter" in changed or "input_file" in changed or ("sample_sheet" in changed and ran):
+        update["audit"] = 1
+    writable = Job.objects.filter(pk=job.pk, user_id=job.user_id, locked=0)
+    if refuse_live:
+        writable = writable.exclude(status__in=LIVE_JOB_STATUSES)
+    previous = {"parameter": job.parameter or "", "input_file": job.input_file or ""}
+    if not writable.update(**update):
+        raise JobEditConflict("The job is locked, no longer writable, or running on a worker.")
+    job.refresh_from_db()
+    for field in changed:
+        Audition(
+            operation=_JOB_EDIT_OPERATIONS[field],
+            related_job=job,
+            job_name=job.job_name,
+            job_ver=job.version,
+            prev_par=previous["parameter"],
+            new_par=job.parameter or "",
+            prev_input=previous["input_file"],
+            current_input=job.input_file or "",
+            protocol=job.protocol.name if job.protocol_id else "",
+            protocol_ver=job.protocol_ver,
+            resume_point=job.resume,
+            user=job.user,
+            comments=(getattr(job, field) or None) if field in _JOB_EDIT_NOTE_FIELDS else None,
+        ).save()
+    return changed
+
+
 def can_mutate(user, obj):
     """Write permission matching QueueDB._OwnerModel.check_owner(read_only=False)."""
     if obj is None:
@@ -859,6 +953,56 @@ def resume_job_from(job, rollback_to=None):
             )
         return job
     job.resume_job(target)
+    return job
+
+
+REQUEUE_MODES = ("clean", "insitu", "resume")
+_REQUEUE_STATUSES = (JobStatus.FINISHED, JobStatus.WRONG, JobStatus.INTERRUPTED)
+
+
+def requeue_job(job, mode, from_step=None):
+    """Queue a finished, failed, or interrupted job again.
+
+    ``clean`` deletes the result folder and runs from the first step.
+    ``insitu`` keeps the folder and runs from the first step. ``resume`` keeps
+    the folder and continues from the current step (failed or interrupted
+    jobs only) or from ``from_step``, which cannot pass the current step.
+
+    Only these terminal states are accepted, so the worker, which claims only
+    waiting jobs, cannot pick the job up between the check and the write. A job
+    that is running, waiting for resources, or already waiting is refused, and
+    so is an array with a running or resource-locked task. An array parent's
+    own status is not checked otherwise: it only summarizes its tasks.
+    ``job`` is refreshed.
+    """
+    if mode not in REQUEUE_MODES:
+        raise JobActionError("mode must be one of: {}.".format(", ".join(REQUEUE_MODES)), code="input")
+    if from_step is not None and mode != "resume":
+        raise JobActionError("from_step applies only to mode resume.", code="input")
+    with transaction.atomic():
+        current = Job.objects.select_related("protocol").filter(pk=job.pk).first()
+        if current is None:
+            raise JobActionError("Job not found.", code="gone")
+        if current.locked:
+            raise JobActionError("This job is locked, please unlock first.", code="locked")
+        _raise_if_live(current.status, _descendant_jobs(current.id), "rerun")
+        # An array parent's status summarizes its tasks, and the model skips
+        # tasks a worker holds, so only the live check above applies to it.
+        is_array = getattr(current, "is_executable", 1) == 0
+        if not is_array and current.status not in _REQUEUE_STATUSES:
+            raise JobActionError("The job is already waiting to run.", code="queued")
+        if mode == "resume":
+            if from_step is None and not is_array and current.status == JobStatus.FINISHED:
+                raise JobActionError(
+                    "A finished job has no failed step. Pass from_step or use mode clean or insitu.",
+                    code="state",
+                )
+            resume_job_from(current, rollback_to=from_step)
+        else:
+            if mode == "clean":
+                maybe_delete_job_files(current)
+            current.rerun_job(insitu=1 if mode == "insitu" else 0)
+    job.refresh_from_db()
     return job
 
 
@@ -2130,6 +2274,9 @@ def _live_block_message(status, descendants, action):
     if action == "purge":
         own_verb = "purging its result files"
         child_verb = "purging this job's result files"
+    elif action == "rerun":
+        own_verb = "running it again"
+        child_verb = "running this job again"
     else:
         own_verb = "deleting it"
         child_verb = "deleting this job"

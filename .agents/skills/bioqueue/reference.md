@@ -12,6 +12,8 @@ Base path `/api/v1/`. Header `Authorization: Bearer <api_key>`. Failures are `{"
 | POST | `/api/v1/jobs/batch/` | `created`, `errors`, `jobs`. See Batch below for 207 and 413 |
 | GET | `/api/v1/jobs/summary/` | `total`, `groups` across all matching jobs |
 | GET | `/api/v1/jobs/files/?name=` | Exact file check per job with `name`, `jobs`, `page`, `page_size`, `total`, `has_next` |
+| POST | `/api/v1/jobs/<id>/edit/` | 200 with updated `job` and `changed` field names |
+| POST | `/api/v1/jobs/<id>/rerun/` | 200 with updated `job`, `mode`, and `resume` (the step it starts from) |
 | POST | `/api/v1/jobs/<id>/rename/` | 200 with `job`, `dry_run`, `rename_count`, `planned_count` |
 | POST | `/api/v1/jobs/<id>/workspace/` | 200 with updated `job` |
 | POST | `/api/v1/jobs/<id>/runner/` | 200 with updated `job` |
@@ -41,6 +43,8 @@ Send JSON to the job POST endpoints. Unknown fields return 400. Write access req
 
 | Operation | Body | Notes |
 | --- | --- | --- |
+| Edit fields | `{"parameter":"threads=8;"}` | Any of `parameter`, `input_file`, `comments`, `array_setting` (at most 100 characters), `sample_sheet`. Omitted fields keep their value. `null` or `""` clears a field. Each value replaces the whole field. A `sample_sheet` requires a template protocol. With a template, a new `input_file` or `sample_sheet` must still expand, or the request returns 400. A worker holding the job (status 1 or -2) returns 409. A changed parameter or input is recorded in the job history and does not start a run. |
+| Rerun | `{"mode":"resume","from_step":2}` | `mode` is required. `clean` deletes the result folder and starts at step 0. `insitu` keeps the folder and starts at step 0. `resume` keeps the folder and continues from the current step. Without `from_step`, it applies only to a failed (-3) or interrupted (2) job. `from_step` is a 0-based step no later than the current one. A higher value is lowered to the current step. Only finished, failed, or interrupted jobs are accepted. Other statuses return 409. An array job is checked through its tasks instead: a running or resource-locked task returns 409, and waiting or finished tasks can be queued again. |
 | Rename | `{"new_name":"run-01","dry_run":true}` | A printable name of 1–100 characters without path separators. Omit `dry_run` or use `false` to apply. A conflict returns 409. |
 | Set workspace | `{"workspace":42}` | ID, unique name, or `null` to clear. |
 | Set runner | `{"runner":"lab-node"}` | ID, unique name, or `null` to clear. A worker holding the job (status 1 or -2) prevents runner changes and returns 409. |

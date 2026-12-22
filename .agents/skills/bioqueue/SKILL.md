@@ -2,7 +2,8 @@
 name: bioqueue
 description: >-
   Use the BioQueue HTTP API to manage workspaces, import protocols, submit
-  jobs or batches to a runner, rename and reassign jobs, monitor progress,
+  jobs or batches to a runner, edit job parameters and inputs, rerun or
+  resume jobs, rename and reassign jobs, monitor progress,
   check files across runs, read logs, download results, and chain analyses.
 ---
 
@@ -88,6 +89,12 @@ protocol_id	job_name	input_file	parameter	array_setting	is_gpu
 
 Use the job ID. Writes require ownership or staff access. A locked job returns 409. A shared read grant does not allow changes.
 
+- To change parameters or inputs, send `POST /api/v1/jobs/<id>/edit/` with only the fields to change, for example `{"parameter":"threads=8;genome=hg38;"}`. The value replaces the whole field, so start from the current `parameter` in `GET /api/v1/jobs/<id>/` and change the one entry. You can also send `input_file`, `comments`, `array_setting`, and `sample_sheet`. `changed` lists the fields whose value changed. A running job or one waiting for resources returns 409. An edit does not run the job again, and a finished job keeps the results of its earlier settings.
+- To run a finished, failed, or interrupted job again, send `POST /api/v1/jobs/<id>/rerun/` with a `mode`:
+  - `{"mode":"resume"}` continues a failed or interrupted job from the step where it stopped. `{"mode":"resume","from_step":2}` restarts from an earlier step (0-based). A later step than the current one is lowered to the current step. Check `resume` in the response.
+  - `{"mode":"insitu"}` starts at the first step and keeps the result folder.
+  - `{"mode":"clean"}` deletes the result folder and then starts at the first step. The deleted files cannot be recovered, and later jobs that read them through `{{History:...}}` lose their inputs. Use it only with the user's authorization.
+  A job that is running, waiting for resources, or already waiting returns 409. So does an array whose task is still running.
 - To rename, preview `POST /api/v1/jobs/<id>/rename/` with `{"new_name":"run-01","dry_run":true}`. This counts matching result files and directories that would also change names. Check downstream references before moving outputs. Apply with `{"new_name":"run-01"}` and a different key. Check that `rename_count` matches `planned_count` after applying. History references are not rewritten.
 - To assign a runner, send `POST /api/v1/jobs/<id>/runner/` with `{"runner":"lab-node"}`. A running job or one waiting for resources returns 409. Do not stop a job to reassign it without the user's authorization.
 - To move a job, send `POST /api/v1/jobs/<id>/workspace/` with `{"workspace":42}`. Use JSON `null` in the corresponding field to clear a runner or workspace. Verify the returned `job`.

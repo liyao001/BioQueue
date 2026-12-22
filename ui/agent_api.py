@@ -419,6 +419,38 @@ def assign_job_from_payload(user, job, field, payload):
     return {"job": job_payload(job)}
 
 
+def edit_job_from_payload(job, payload):
+    """Change any of services.EDITABLE_JOB_FIELDS on a job no worker holds."""
+    _reject_unknown(payload, set(services.EDITABLE_JOB_FIELDS))
+    if not payload:
+        raise AgentInputError("Supply at least one of: {}.".format(", ".join(services.EDITABLE_JOB_FIELDS)))
+    try:
+        changed = services.update_job_fields(job, payload, refuse_live=True)
+    except services.JobEditError as exc:
+        raise AgentInputError(str(exc)) from exc
+    except services.JobEditConflict as exc:
+        raise AgentConflictError(str(exc)) from exc
+    return {"job": job_payload(job), "changed": changed}
+
+
+def rerun_job_from_payload(job, payload):
+    """Queue a finished, failed, or interrupted job again. mode is required."""
+    _reject_unknown(payload, {"mode", "from_step"})
+    mode = payload.get("mode")
+    if not isinstance(mode, str) or mode not in services.REQUEUE_MODES:
+        raise AgentInputError("mode is required: {}.".format(", ".join(services.REQUEUE_MODES)))
+    from_step = payload.get("from_step")
+    if from_step is not None and (isinstance(from_step, bool) or not isinstance(from_step, int) or from_step < 0):
+        raise AgentInputError("from_step must be a step index of 0 or more.")
+    try:
+        services.requeue_job(job, mode, from_step=from_step)
+    except services.JobActionError as exc:
+        if exc.code == "input":
+            raise AgentInputError(str(exc)) from exc
+        raise AgentConflictError(str(exc)) from exc
+    return {"job": job_payload(job), "mode": mode, "resume": job.resume}
+
+
 def rename_job_from_payload(job, payload):
     _reject_unknown(payload, {"new_name", "dry_run"})
     name = payload.get("new_name")
@@ -704,6 +736,16 @@ def discovery():
             {"method": "POST", "path": "/api/v1/jobs/<id>/runner/", "description": "Set runner by id or unique name, or clear with null. Jobs held by a worker cannot change runner."},
             {"method": "POST", "path": "/api/v1/jobs/<id>/workspace/", "description": "Set workspace by id or unique name, or clear with null."},
             {"method": "GET", "path": "/api/v1/jobs/<id>/", "description": "Job status, parameters, and inputs."},
+            {
+                "method": "POST",
+                "path": "/api/v1/jobs/<id>/edit/",
+                "description": "Change any of parameter, input_file, comments, array_setting, sample_sheet. Omitted fields are kept; null or \"\" clears one. Returns changed field names. A running job returns 409. A finished job keeps its results until it is rerun.",
+            },
+            {
+                "method": "POST",
+                "path": "/api/v1/jobs/<id>/rerun/",
+                "description": "Queue a finished, failed, or interrupted job again. mode clean deletes the result folder and starts at step 0; insitu keeps it and starts at step 0; resume continues from the failed step, or from from_step. Live or already waiting jobs return 409.",
+            },
             {
                 "method": "POST",
                 "path": "/api/v1/jobs/<id>/rename/",

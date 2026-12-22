@@ -15,6 +15,7 @@ from ..agent_api import (
     create_workspace_from_payload,
     discovery,
     download_named_result,
+    edit_job_from_payload,
     error,
     import_protocol_document,
     job_graph,
@@ -29,6 +30,7 @@ from ..agent_api import (
     read_job_log,
     read_json,
     rename_job_from_payload,
+    rerun_job_from_payload,
     summarize_jobs,
 )
 
@@ -150,6 +152,40 @@ def job_detail(request, pk):
     if err:
         return err
     return JsonResponse({"job": job_payload(job)})
+
+
+@agent_api
+def job_edit(request, pk):
+    rejected = _method(request, ("POST",))
+    if rejected:
+        return rejected
+    job, err = _writable(request, pk)
+    if err:
+        return err
+    try:
+        result = edit_job_from_payload(job, read_json(request))
+    except (AgentInputError, services.ProtocolTemplateError) as exc:
+        return error(str(exc), 400)
+    except AgentConflictError as exc:
+        return error(str(exc), 409)
+    return JsonResponse(result)
+
+
+@agent_api
+def job_rerun(request, pk):
+    rejected = _method(request, ("POST",))
+    if rejected:
+        return rejected
+    job, err = _writable(request, pk)
+    if err:
+        return err
+    try:
+        result = rerun_job_from_payload(job, read_json(request))
+    except AgentInputError as exc:
+        return error(str(exc), 400)
+    except AgentConflictError as exc:
+        return error(str(exc), 409)
+    return JsonResponse(result)
 
 
 @agent_api
