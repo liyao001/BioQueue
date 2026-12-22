@@ -46,11 +46,15 @@ JOB_FIELDS = {
     "sample_sheet",
     "runner",
 }
-BATCH_FIELDS = {"tsv", "workspace"}
+BATCH_FIELDS = {"tsv", "workspace", "runner", "compact"}
 
 
 class AgentInputError(ValueError):
     """A request the agent can fix by changing the JSON."""
+
+
+class AgentConflictError(ValueError):
+    """A valid request conflicts with existing state."""
 
 
 def error(message, status):
@@ -265,6 +269,44 @@ def list_jobs(user, params):
     }
 
 
+def summarize_jobs(user, params):
+    groups = [
+        {
+            "status": row["status"],
+            "status_label": status_label(row["status"]),
+            "runner": row["slave_id"],
+            "runner_name": row["slave__name"] or "",
+            "count": row["count"],
+        }
+        for row in services.job_status_counts(user, params)
+    ]
+    return {"total": sum(g["count"] for g in groups), "groups": groups}
+
+
+def list_job_outputs(user, params):
+    """Check a relative output name on one page of readable jobs, including misses."""
+    name = (params.get("name") or "").strip().replace("\\", "/")
+    if not name or not name.isprintable() or any(part in ("", ".", "..") for part in name.split("/")):
+        raise AgentInputError("Supply a relative file name in name.")
+    page, paginator = services.job_output_page(user, params)
+    items = []
+    for job in page.object_list:
+        path = open_named_result(job, name)
+        try:
+            size = os.path.getsize(path) if path else None
+        except OSError:
+            size = None
+        items.append({"id": job.id, "job_name": job.job_name, "exists": size is not None, "size": size})
+    return {
+        "name": name,
+        "jobs": items,
+        "page": page.number,
+        "page_size": paginator.per_page,
+        "total": paginator.count,
+        "has_next": page.has_next(),
+    }
+
+
 def resolve_protocol(user, value):
     if value is None or value == "":
         return None
@@ -332,6 +374,8 @@ def create_batch_from_request(user, request):
     ctype = (request.content_type or "").lower()
     raw = request.body or b""
     workspace_value = None
+    runner_value = None
+    compact = False
     if "json" in ctype or raw.lstrip().startswith(b"{") or raw.lstrip().startswith(b"["):
         payload = read_json(request)
         _reject_unknown(payload, BATCH_FIELDS)
@@ -339,6 +383,10 @@ def create_batch_from_request(user, request):
         if not isinstance(tsv, str):
             raise AgentInputError("tsv must be a string.")
         workspace_value = payload.get("workspace")
+        runner_value = payload.get("runner")
+        compact = payload.get("compact", False)
+        if not isinstance(compact, bool):
+            raise AgentInputError("compact must be a boolean.")
     else:
         try:
             tsv = raw.decode("utf-8")
@@ -347,11 +395,57 @@ def create_batch_from_request(user, request):
     if not tsv.strip():
         raise AgentInputError("No TSV provided.")
     workspace = _lookup(user, workspace_value, services.assignable_workspaces(user), "Workspace")
-    result = services.create_jobs_batch(delegate_for(user), tsv, workspace=workspace)
+    runner = _lookup(user, runner_value, services.assignable_runners(user), "Runner")
+    result = services.create_jobs_batch(delegate_for(user), tsv, workspace=workspace, slave=runner)
     return {
         "created": result["created"],
         "errors": result["errors"],
-        "jobs": [job_payload(job) for job in result["jobs"]],
+        "jobs": [
+            {"id": j.id, "job_name": j.job_name, "runner": j.slave_id, "workspace": j.workspace_id}
+            if compact else job_payload(j)
+            for j in result["jobs"]
+        ],
+    }
+
+
+def assign_job_from_payload(user, job, field, payload):
+    _reject_unknown(payload, {field})
+    if field not in payload or (isinstance(payload[field], str) and not payload[field].strip()):
+        raise AgentInputError("Supply {} or use null to clear it.".format(field))
+    choices = services.assignable_runners(user) if field == "runner" else services.assignable_workspaces(user)
+    target = _lookup(user, payload[field], choices, field.title())
+    if not services.assign_job(job, field, target):
+        raise AgentConflictError("The job is locked, no longer writable, or running on a worker.")
+    return {"job": job_payload(job)}
+
+
+def rename_job_from_payload(job, payload):
+    _reject_unknown(payload, {"new_name", "dry_run"})
+    name = payload.get("new_name")
+    if not isinstance(name, str) or not name.strip():
+        raise AgentInputError("new_name is required.")
+    name = name.strip()
+    if len(name) > 100:
+        raise AgentInputError("new_name is too long (max 100 characters).")
+    if name in (".", "..") or "/" in name or "\\" in name or not name.isprintable():
+        raise AgentInputError("new_name must be a printable name without path separators.")
+    dry_run = payload.get("dry_run", False)
+    if not isinstance(dry_run, bool):
+        raise AgentInputError("dry_run must be a boolean.")
+    if job.result and contained_result_dir(job) is None:
+        raise AgentConflictError("Cannot rename a job with an invalid result folder.")
+
+    # The UI service also renames matching output paths. Never expose absolute
+    # server paths in the response, including when a destination already exists.
+    result = services.rename_job(job, name, dry_run=dry_run)
+    if result["conflicts"]:
+        raise AgentConflictError("Rename conflicts: {}.".format(len(result["conflicts"])))
+    count = len(result["renames"]) if dry_run else result["filesRenamed"] + result["dirsRenamed"]
+    return {
+        "job": job_payload(job),
+        "dry_run": dry_run,
+        "rename_count": count,
+        "planned_count": len(result["renames"]),
     }
 
 
@@ -547,6 +641,27 @@ def list_workspaces(user):
     }
 
 
+def create_workspace_from_payload(user, payload):
+    _reject_unknown(payload, {"name", "description"})
+    name = payload.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise AgentInputError("name is required.")
+    name = name.strip()
+    if len(name) > 255:
+        raise AgentInputError("name is too long (max 255 characters).")
+    description = payload.get("description", "")
+    if not isinstance(description, str):
+        raise AgentInputError("description must be a string.")
+    if "\x00" in name or "\x00" in description:
+        raise AgentInputError("Workspace fields cannot contain null characters.")
+    workspace = services.create_workspace(user, name, description)
+    if workspace is None:
+        raise AgentConflictError("A workspace with this name already exists.")
+    return {
+        "workspace": {"id": workspace.id, "name": workspace.name, "description": workspace.description}
+    }
+
+
 def list_runners(user):
     return {
         "runners": [
@@ -582,9 +697,18 @@ def discovery():
             {
                 "method": "POST",
                 "path": "/api/v1/jobs/batch/",
-                "description": "Create jobs from TSV columns protocol_id, job_name, input_file, parameter, optional array_setting, optional is_gpu. 201 when every row is created, 207 when some rows are skipped, 400 when none are.",
+                "description": "Create jobs from TSV columns protocol_id, job_name, input_file, parameter, optional array_setting, optional is_gpu. JSON accepts tsv and optional workspace and runner by id or unique name for all rows. Use compact=true for short job receipts. 201 when every row is created, 207 when some rows are skipped, 400 when none are.",
             },
+            {"method": "GET", "path": "/api/v1/jobs/summary/", "description": "Counts grouped by status and runner for all jobs matching the job list filters."},
+            {"method": "GET", "path": "/api/v1/jobs/files/", "description": "Check an exact relative file name with ?name= across a page of jobs. Accepts job list filters and pagination."},
+            {"method": "POST", "path": "/api/v1/jobs/<id>/runner/", "description": "Set runner by id or unique name, or clear with null. Jobs held by a worker cannot change runner."},
+            {"method": "POST", "path": "/api/v1/jobs/<id>/workspace/", "description": "Set workspace by id or unique name, or clear with null."},
             {"method": "GET", "path": "/api/v1/jobs/<id>/", "description": "Job status, parameters, and inputs."},
+            {
+                "method": "POST",
+                "path": "/api/v1/jobs/<id>/rename/",
+                "description": "Set new_name for a job and rename matching output files and directories. Use dry_run=true to preview the count.",
+            },
             {
                 "method": "GET",
                 "path": "/api/v1/jobs/<id>/logs/?kind=stdout|stderr",
@@ -605,6 +729,7 @@ def discovery():
             {"method": "GET", "path": "/api/v1/protocols/<id>/", "description": "Protocol JSON."},
             {"method": "POST", "path": "/api/v1/protocols/import/", "description": "Import a protocol JSON document."},
             {"method": "GET", "path": "/api/v1/workspaces/", "description": "Workspaces this account can assign."},
+            {"method": "POST", "path": "/api/v1/workspaces/", "description": "Create a workspace with a name and an optional description."},
             {"method": "GET", "path": "/api/v1/runners/", "description": "Named runners. SSH details are not included."},
         ],
     }

@@ -9,7 +9,12 @@ Base path `/api/v1/`. Header `Authorization: Bearer <api_key>`. Failures are `{"
 | GET | `/api/v1/` | Discovery document |
 | GET | `/api/v1/jobs/` | `jobs`, `page`, `page_size`, `total`, `has_next` |
 | POST | `/api/v1/jobs/` | 201 `{"job": {...}}` |
-| POST | `/api/v1/jobs/batch/` | 201, 207, or 400. Body has `created`, `errors`, `jobs` |
+| POST | `/api/v1/jobs/batch/` | `created`, `errors`, `jobs`. See Batch below for 207 and 413 |
+| GET | `/api/v1/jobs/summary/` | `total`, `groups` across all matching jobs |
+| GET | `/api/v1/jobs/files/?name=` | Exact file check per job with `name`, `jobs`, `page`, `page_size`, `total`, `has_next` |
+| POST | `/api/v1/jobs/<id>/rename/` | 200 with `job`, `dry_run`, `rename_count`, `planned_count` |
+| POST | `/api/v1/jobs/<id>/workspace/` | 200 with updated `job` |
+| POST | `/api/v1/jobs/<id>/runner/` | 200 with updated `job` |
 | GET | `/api/v1/jobs/<id>/` | `{"job": {...}}` |
 | GET | `/api/v1/jobs/<id>/logs/?kind=stdout\|stderr` | `kind`, `text`, `truncated`. `unavailable` when the file cannot be read |
 | GET | `/api/v1/jobs/<id>/files/` | `items` of `name`, `size`, `size_label`, `created`, `is_link` |
@@ -19,9 +24,28 @@ Base path `/api/v1/`. Header `Authorization: Bearer <api_key>`. Failures are `{"
 | GET | `/api/v1/protocols/<id>/` | Protocol JSON |
 | POST | `/api/v1/protocols/import/` | 201 `protocol`, `missing_references`, `unchanged_environments` |
 | GET | `/api/v1/workspaces/` | `workspaces` of `id`, `name` |
+| POST | `/api/v1/workspaces/` | 201 with `workspace` containing `id`, `name`, `description` |
 | GET | `/api/v1/runners/` | `runners` of `id`, `name`. No SSH fields |
 
 List filters match the job monitor: `q`, `status`, `protocol`, `workspace`, `job_name`, `scope` (`own`, `shared`, `all`), `page`, `page_size` (max 100).
+
+Use numeric workspace and protocol IDs in list filters. The summary and file check use the same filters and read scope. A summary ignores pagination. Each group has `status`, `status_label`, `runner`, `runner_name`, and `count`. An unassigned job has runner `null`.
+
+For the file check, pass a relative path such as `name=reports%2Fscores.csv`. Each row has `id`, `job_name`, `exists`, and `size` in bytes. An absent or inaccessible result has `exists=false` and `size=null`. An empty file has `exists=true` and `size=0`. Use the single job download endpoint to read the file.
+
+## Workspaces and job changes
+
+Create a workspace with `{"name":"experiment","description":"Optional description"}`. The trimmed name must be nonempty and at most 255 characters. The account's delegate owns the workspace. Duplicate names for that owner return 409.
+
+Send JSON to the job POST endpoints. Unknown fields return 400. Write access requires the owner or staff. Inaccessible jobs return 404 and locked jobs return 409.
+
+| Operation | Body | Notes |
+| --- | --- | --- |
+| Rename | `{"new_name":"run-01","dry_run":true}` | A printable name of 1–100 characters without path separators. Omit `dry_run` or use `false` to apply. A conflict returns 409. |
+| Set workspace | `{"workspace":42}` | ID, unique name, or `null` to clear. |
+| Set runner | `{"runner":"lab-node"}` | ID, unique name, or `null` to clear. A worker holding the job (status 1 or -2) prevents runner changes and returns 409. |
+
+A rename also moves matching files and directories as in the UI. Preview and apply require distinct idempotency keys. Compare `planned_count` with `rename_count` after applying. The preview reports planned changes in both fields. Check for a difference because some moves may fail. Downstream `{{History:...}}` tokens keep their previous paths.
 
 ## Job record
 
@@ -61,11 +85,15 @@ List filters match the job monitor: `q`, `status`, `protocol`, `workspace`, `job
 
 ## Batch
 
-JSON `{"tsv": "<text>", "workspace": <id or name>}` or a raw UTF-8 TSV body. Each line:
+Use JSON `{"tsv":"...","workspace":42,"runner":"lab-node","compact":true}` or a raw UTF-8 TSV body. Each line has these fields.
 
 ```text
 protocol_id	job_name	input_file	parameter	array_setting	is_gpu
 ```
+
+The JSON fields `workspace` and `runner` are optional and take an ID or unique name for all rows. An invalid destination rejects the whole request. The optional boolean `compact` defaults to false. When true, each successful entry contains only `id`, `job_name`, `workspace` and `runner`. Raw TSV uses the defaults. Omit the header.
+
+201 means all rows succeeded. 400 means none were accepted. With an idempotency key, a response exceeding 1,000,000 characters returns 413 and rolls back job creation. Retry with `compact: true` or smaller batches, giving each changed request a fresh key.
 
 At least four columns. `errors` entries are `{"line": <n>, "error": "..."}`. On 207 the successful rows are already queued.
 

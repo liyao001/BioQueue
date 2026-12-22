@@ -15,3 +15,31 @@
 - [ ] Samples (`/ui/register-sample/` …) — skipped; see `CHANGELOG.md`
 - [ ] Learning / predictions UI — skipped; see `CHANGELOG.md`
 - [ ] Share protocol with peer — skipped; see `CHANGELOG.md`
+
+## BioQueue agent integrations (deferred)
+
+Resume after current priorities are complete. Keep permissions and job validation in BioQueue. Build the Python client first so scripts and MCP tools use the same API calls.
+
+### 1. REST API and skill
+
+- [ ] Check API discovery against the [skill](../.agents/skills/bioqueue/SKILL.md) and [endpoint reference](../.agents/skills/bioqueue/reference.md). Document fallback behavior for older servers.
+- [ ] Add a repeatable integration test for workspace creation, runner selection, batch submission, progress checks and result retrieval using an isolated test database.
+
+### 2. Python client
+
+- [ ] Build a lightweight client for `/api/v1/` with `BioQueue.from_env()`, timeouts and token redaction.
+- [ ] Cover workspaces, runners, protocols, jobs, status summaries, logs, file checks, downloads and dependencies.
+- [ ] Handle pagination and safe retries. Preserve idempotency keys across retries, handle partial batches and avoid duplicate jobs.
+- [ ] Test a synthetic 1,134-job workload with explicit runner assignment and compact responses. Verify one job per input and matching results.
+
+### 3. MCP server
+
+- [ ] Wrap the Python client in an optional MCP server. Start with local stdio and read-only tools for discovery, monitoring and results.
+- [ ] Add clearly labeled tools for submitting jobs, creating workspaces, previewing renames and changing assignments. Test access checks and locked jobs.
+- [ ] Verify that the same workflow produces equivalent results through Python and MCP.
+
+### 4. Packaging and documentation
+
+- [ ] Document installation, authentication, examples and troubleshooting for scripts and MCP clients.
+- [ ] Update the skill to use MCP or the Python client when available and retain direct HTTP access.
+- [ ] Test clean installs and prepare versioned releases of the client, MCP server and skill.

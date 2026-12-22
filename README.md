@@ -96,6 +96,12 @@ To start another project, add an account under **Users** in the user menu and si
 
 `Ctrl-C` stops both processes. `bioqueue worker` and `bioqueue serve` start them separately. `python install.py` is the same as `bioqueue init`.
 
+## Use BioQueue with an AI agent
+
+The [BioQueue skill](.agents/skills/bioqueue/SKILL.md) explains how to submit jobs, monitor a workspace, and retrieve results through the HTTP API. The [API reference](.agents/skills/bioqueue/reference.md) lists endpoints and request fields.
+
+Set `BIOQUEUE_URL` to your server address and `BIOQUEUE_TOKEN` to the API key from **Account** in the agent's environment. Keep the token out of version control.
+
 ## Going further
 
 - **Cluster submission**: set the cluster type and resources in `config/custom.conf`; the worker then submits steps to the scheduler instead of running them locally.

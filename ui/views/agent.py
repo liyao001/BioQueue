@@ -1,19 +1,25 @@
 """HTTP entry points for the agent API. Parsing and JSON live here; records go through services."""
 
+from django.db import transaction
 from django.http import JsonResponse
 
 from .. import services
 from ..agent_api import (
+    MAX_IDEMPOTENCY_BODY,
+    AgentConflictError,
     AgentInputError,
     agent_api,
+    assign_job_from_payload,
     create_batch_from_request,
     create_job_from_payload,
+    create_workspace_from_payload,
     discovery,
     download_named_result,
     error,
     import_protocol_document,
     job_graph,
     job_payload,
+    list_job_outputs,
     list_jobs,
     list_protocols,
     list_result_files,
@@ -22,6 +28,8 @@ from ..agent_api import (
     protocol_document,
     read_job_log,
     read_json,
+    rename_job_from_payload,
+    summarize_jobs,
 )
 
 
@@ -37,6 +45,15 @@ def _readable(request, pk):
     job = services.get_readable_job(request.agent_user, pk)
     if job is None:
         return None, error("Job not found or not accessible.", 404)
+    return job, None
+
+
+def _writable(request, pk):
+    job = services.get_writable_job(request.agent_user, pk)
+    if job is None:
+        return None, error("Job not found or not accessible.", 404)
+    if job.locked:
+        return None, error("This job is locked.", 409)
     return job, None
 
 
@@ -64,6 +81,43 @@ def jobs(request):
 
 
 @agent_api
+def jobs_summary(request):
+    rejected = _method(request, ("GET",))
+    if rejected:
+        return rejected
+    return JsonResponse(summarize_jobs(request.agent_user, request.GET))
+
+
+@agent_api
+def jobs_files(request):
+    rejected = _method(request, ("GET",))
+    if rejected:
+        return rejected
+    try:
+        return JsonResponse(list_job_outputs(request.agent_user, request.GET))
+    except AgentInputError as exc:
+        return error(str(exc), 400)
+
+
+@agent_api
+def job_assignment(request, pk, field):
+    rejected = _method(request, ("POST",))
+    if rejected:
+        return rejected
+    job, err = _writable(request, pk)
+    if err:
+        return err
+    try:
+        result = assign_job_from_payload(request.agent_user, job, field, read_json(request))
+    except AgentInputError as exc:
+        return error(str(exc), 400)
+    except AgentConflictError as exc:
+        return error(str(exc), 409)
+    return JsonResponse(result)
+
+
+@agent_api
+@transaction.atomic
 def jobs_batch(request):
     rejected = _method(request, ("POST",))
     if rejected:
@@ -79,8 +133,12 @@ def jobs_batch(request):
     if result["errors"]:
         result = dict(result)
         result["error"] = "Some rows were skipped."
-        return JsonResponse(result, status=207)
-    return JsonResponse(result, status=201)
+    response = JsonResponse(result, status=207 if result["errors"] else 201)
+    # A large response would otherwise drop the replay record after inserting jobs.
+    if request.headers.get("Idempotency-Key") and len(response.content) > MAX_IDEMPOTENCY_BODY:
+        transaction.set_rollback(True)
+        return error("No jobs created. Retry with compact=true or smaller batches and new keys.", 413)
+    return response
 
 
 @agent_api
@@ -92,6 +150,23 @@ def job_detail(request, pk):
     if err:
         return err
     return JsonResponse({"job": job_payload(job)})
+
+
+@agent_api
+def job_rename(request, pk):
+    rejected = _method(request, ("POST",))
+    if rejected:
+        return rejected
+    job, err = _writable(request, pk)
+    if err:
+        return err
+    try:
+        result = rename_job_from_payload(job, read_json(request))
+    except AgentInputError as exc:
+        return error(str(exc), 400)
+    except AgentConflictError as exc:
+        return error(str(exc), 409)
+    return JsonResponse(result)
 
 
 @agent_api
@@ -178,10 +253,18 @@ def protocol_import(request):
 
 @agent_api
 def workspaces(request):
-    rejected = _method(request, ("GET",))
+    rejected = _method(request, ("GET", "POST"))
     if rejected:
         return rejected
-    return JsonResponse(list_workspaces(request.agent_user))
+    if request.method == "GET":
+        return JsonResponse(list_workspaces(request.agent_user))
+    try:
+        result = create_workspace_from_payload(request.agent_user, read_json(request))
+    except AgentInputError as exc:
+        return error(str(exc), 400)
+    except AgentConflictError as exc:
+        return error(str(exc), 409)
+    return JsonResponse(result, status=201)
 
 
 @agent_api

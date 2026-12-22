@@ -10,9 +10,10 @@ import os
 import re
 from functools import reduce
 
+from django.contrib.auth import get_user_model
 from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
-from django.db.models import Q
+from django.db.models import Count, Q
 from django.db.utils import NotSupportedError
 from django.utils import timezone
 
@@ -121,6 +122,17 @@ def filter_environment_choices(queryset, q, limit=40):
 def visible_references(user):
     delegate = delegate_for(user)
     return Reference.objects.filter(Q(user=delegate) | Q(user=None)).order_by("-id")
+
+
+@transaction.atomic
+def create_workspace(user, name, description=""):
+    """Keep names unambiguous for agents without changing existing UI names."""
+    owner = delegate_for(user)
+    # Serialize creates for this account even when it has no workspace rows yet.
+    get_user_model().objects.select_for_update().only("pk").get(pk=owner.pk)
+    if Workspace.objects.filter(user=owner, name=name).exists():
+        return None
+    return Workspace.objects.create(user=owner, name=name, description=description)
 
 
 def visible_workspaces(user):
@@ -295,6 +307,22 @@ def search_jobs(user, params):
             qs = qs.filter(visibility__gte=1)
 
     return qs.select_related("protocol", "workspace", "slave").order_by("-create_time", "-pk")
+
+
+def job_output_page(user, params):
+    """Avoid fetching parameters, protocol documents and runner credentials for file checks."""
+    jobs = search_jobs(user, params).select_related(None).only("id", "user_id", "job_name", "run_dir", "result")
+    return paginate(jobs, None, params=params)
+
+
+def job_status_counts(user, params):
+    """Group the full, access-filtered monitor query without loading job records."""
+    return (
+        search_jobs(user, params)
+        .values("status", "slave_id", "slave__name")
+        .annotate(count=Count("pk"))
+        .order_by("status", "slave_id")
+    )
 
 
 def get_readable_job(user, pk):
@@ -567,6 +595,24 @@ def job_seed_summaries(user, ids):
         for j in Job.objects.filter(accessible_job_q(user), id__in=list(ids)).values("id", "job_name", "status")
     }
     return [rows[i] for i in ids if i in rows]
+
+
+@transaction.atomic
+def assign_job(job, field, target):
+    """Update a writable job only if its owner, lock and worker state still allow it."""
+    writable = Job.objects.filter(pk=job.pk, user_id=job.user_id, locked=0)
+    if field == "runner":
+        writable = writable.exclude(status__in=LIVE_JOB_STATUSES)
+        column = "slave"
+    elif field == "workspace":
+        column = "workspace"
+    else:
+        raise ValueError("Unknown job assignment.")
+    if not writable.update(**{column: target}):
+        return False
+    job.refresh_from_db()
+    audit_operation(job, "Changed " + field, comment=str(target.pk) if target else "")
+    return True
 
 
 def rename_job(job, new_name, dry_run=False):
@@ -3109,7 +3155,7 @@ def recent_igv_jobs(user, q="", page=1):
     return rows, job_page
 
 
-def create_jobs_batch(user, tsv_content, workspace=None):
+def create_jobs_batch(user, tsv_content, workspace=None, slave=None):
     """
     Create jobs from TSV lines: protocol_id\\tjob_name\\tinput_file\\tparameter[\\tarray_setting][\\tis_gpu].
 
@@ -3130,10 +3176,10 @@ def create_jobs_batch(user, tsv_content, workspace=None):
         run_dir = ""
 
     for idx, raw in enumerate(lines, start=1):
-        line = (raw or "").strip()
-        if not line:
+        # Keep a trailing tab when the fourth column (parameter) is empty.
+        if not raw.strip():
             continue
-        parts = line.split("\t")
+        parts = raw.strip(" ").split("\t")
         if len(parts) < 4:
             errors.append({"line": idx, "error": "expected at least 4 columns"})
             continue
@@ -3176,6 +3222,7 @@ def create_jobs_batch(user, tsv_content, workspace=None):
                     user=delegate,
                     is_gpu_job=is_gpu_job,
                     workspace=workspace,
+                    slave=slave,
                     array_setting=array_setting,
                     visibility=1,
                 )

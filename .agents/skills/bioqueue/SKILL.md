@@ -1,11 +1,9 @@
 ---
 name: bioqueue
 description: >-
-  Run and inspect BioQueue analyses through the /api/v1/ HTTP API: create
-  protocols, create jobs, poll status, read logs, and download results. Use
-  when the user asks to write or import a BioQueue protocol, run a
-  bioinformatics job or protocol in BioQueue, queue an analysis, check a
-  BioQueue job, read its log, or chain a job to an earlier result.
+  Use the BioQueue HTTP API to manage workspaces, import protocols, submit
+  jobs or batches to a runner, rename and reassign jobs, monitor progress,
+  check files across runs, read logs, download results, and chain analyses.
 ---
 
 # Use BioQueue
@@ -16,17 +14,23 @@ Drive a running BioQueue through `GET` and `POST /api/v1/`. A session cookie is 
 
 1. Base URL: `BIOQUEUE_URL`, or `http://127.0.0.1:8000`.
 2. Token: `BIOQUEUE_TOKEN`. Send `Authorization: Bearer $BIOQUEUE_TOKEN`.
-3. If the variable is missing or the response is 401, ask the user for the key on **Account** (`/ui/account/`). Do not invent one, and do not rotate it unless they ask.
-4. Confirm with `GET /api/v1/`.
+3. If the variable is missing or the response is 401, ask the user to set `BIOQUEUE_TOKEN` locally using the key on **Account** (`/ui/account/`). Keep the key out of chat. Rotate it only if requested.
+4. Check `GET /api/v1/` for supported endpoints. Older servers can lack the management endpoints or batch runner option. Verify the batch description before relying on runner selection.
 
 Pass the token with an environment variable in the header. Do not write it into the repo, a job comment, or a command that gets committed.
+
+## Choose a workspace and runner
+
+- Look up the exact names with `GET /api/v1/workspaces/` and `GET /api/v1/runners/`. Use numeric IDs when names are ambiguous. A runner name must match exactly.
+- For a requested new workspace, send `POST /api/v1/workspaces/` with `{"name":"benchmark","description":"Comparison runs"}`. Use the returned `workspace.id` for submissions. A duplicate name returns 409. Check the existing workspace before reusing it.
+- When the user names a runner, set `runner` at creation and verify the resulting assignment. A worker bound to a runner can leave unassigned jobs waiting.
 
 ## Submit one job
 
 1. `GET /api/v1/protocols/`, `/workspaces/`, and `/runners/`. Use an id or a unique name. If `has_more` is true, do not guess at protocols past the page; ask for an id.
 2. If the protocol does not exist, create it with the steps in **Create a protocol**. Importing the same name again is an error.
 3. `POST /api/v1/jobs/` with `job_name`, `protocol`, and the inputs. Optional: `parameter`, `input_file`, `workspace`, `comments`, `is_gpu_job`, `array_setting`, `sample_sheet`, `runner`. Unknown fields are a 400.
-4. Send `Idempotency-Key` on every create and import. Use a stable key for that logical run, such as `liver-rep1`. Retry a lost response with the **same key and the same body**. The first response is returned again, including its job id. A different body with that key is 409; choose a new key only when the request itself changed. A 409 that says the key is in progress means the first request is still running: wait, then retry the same request. An abandoned claim can be retried after two minutes.
+4. Send `Idempotency-Key` on every POST, including changes to existing jobs. Use a stable key for that logical run, such as `liver-rep1`. Retry a lost response with the **same key and the same body**. The first response is returned again, including its job id. A different body with that key is 409; choose a new key only when the request itself changed. A 409 that says the key is in progress means the first request is still running: wait, then retry the same request. An abandoned claim can be retried after two minutes.
 
 `parameter` is `name=value;` repeated, for example `threads=8;`. `sample_sheet` is only valid on a protocol that has a template; its shape is in [reference.md](reference.md). `job_name` is at most 100 characters.
 
@@ -61,7 +65,13 @@ A multi-line script sets `software` to `__SHELL__` and puts the script in `param
 
 ## Submit many jobs
 
-`POST /api/v1/jobs/batch/` with `{"tsv": "...", "workspace": <id or name>}`. Columns, tab-separated:
+Send `POST /api/v1/jobs/batch/` with a JSON body. The optional `workspace` and `runner` apply to every row. Group jobs by destination. For large batches use `compact: true` to receive only the job ID, name, workspace ID and runner ID per successful row.
+
+```json
+{"workspace":42,"runner":"lab-node","compact":true,"tsv":"7\trun-01\tinput-a.tsv\tthreads=4;\n7\trun-02\tinput-b.tsv\tthreads=4;"}
+```
+
+Supply tab-separated values in this order without a header.
 
 ```text
 protocol_id	job_name	input_file	parameter	array_setting	is_gpu
@@ -72,8 +82,21 @@ protocol_id	job_name	input_file	parameter	array_setting	is_gpu
 - **201** — every row was created.
 - **207** — some rows were created. Read `errors` and do not resubmit the rows already in `jobs`.
 - **400** — nothing was created.
+- **413** — a keyed batch response exceeded the replay limit and the batch was rolled back. Use compact responses or split into smaller batches with new keys.
+
+## Update an existing job
+
+Use the job ID. Writes require ownership or staff access. A locked job returns 409. A shared read grant does not allow changes.
+
+- To rename, preview `POST /api/v1/jobs/<id>/rename/` with `{"new_name":"run-01","dry_run":true}`. This counts matching result files and directories that would also change names. Check downstream references before moving outputs. Apply with `{"new_name":"run-01"}` and a different key. Check that `rename_count` matches `planned_count` after applying. History references are not rewritten.
+- To assign a runner, send `POST /api/v1/jobs/<id>/runner/` with `{"runner":"lab-node"}`. A running job or one waiting for resources returns 409. Do not stop a job to reassign it without the user's authorization.
+- To move a job, send `POST /api/v1/jobs/<id>/workspace/` with `{"workspace":42}`. Use JSON `null` in the corresponding field to clear a runner or workspace. Verify the returned `job`.
 
 ## Wait, then read the outcome
+
+For many jobs, use `GET /api/v1/jobs/summary/?workspace=42`. It returns a total and counts grouped by status and runner for the entire filtered selection. Check for unexpected runner IDs. Use `GET /api/v1/jobs/?workspace=42&status=-3` to inspect failures.
+
+To check one output across jobs, request `GET /api/v1/jobs/files/?workspace=42&name=results.csv&page_size=100`. Follow `has_next` by incrementing `page`. Match by job ID and check `exists` and `size` before reusing an output. A zero-byte file can exist.
 
 Poll `GET /api/v1/jobs/<id>/` every few seconds. Stop on a terminal `status`:
 
