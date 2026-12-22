@@ -1678,6 +1678,47 @@ class ClusterSupportHardeningTests(unittest.TestCase):
             )
         self.assertEqual(rc, 1)
 
+    def test_each_poll_drops_broken_connection(self):
+        # if_terminate and _sync_job_status swallow DB errors, so a dropped
+        # connection must be healed by the poll loop itself.
+        events = []
+        statuses = iter([1, 0])
+
+        def query(*_a, extras=None):
+            events.append("poll")
+            return next(statuses)
+
+        fake_model = SimpleNamespace(
+            submit_job=lambda *a, extras=None: "12",
+            query_job_status=query,
+            fetch_results=lambda *a, extras=None: True,
+            cancel_job=lambda *a, extras=None: 1,
+        )
+        workspace = tempfile.mkdtemp(prefix="bq-heal-")
+        with patch("worker.cluster_support.dispatch", return_value=fake_model), patch(
+            "worker.cluster_support._sync_job_status", return_value=True
+        ), patch("worker.cluster_support.time.sleep"), patch(
+            "worker.cluster_support.if_terminate", return_value=False
+        ), patch(
+            "worker.cluster_support.close_old_connections",
+            side_effect=lambda: events.append("heal"),
+        ):
+            rc = cluster_main(
+                "Slurm",
+                "echo hi",
+                987654321,
+                0,
+                1,
+                "1G",
+                "1G",
+                "q",
+                workspace,
+                os.path.join(workspace, "job.log"),
+                extras={"body": "echo hi"},
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(events, ["heal", "poll", "heal", "poll"])
+
     def test_user_terminate_returns_interrupt_sentinel(self):
         from worker.queue.constants import STEP_USER_INTERRUPTED
 

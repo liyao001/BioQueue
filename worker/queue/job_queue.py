@@ -708,6 +708,7 @@ class JobQueue:
                 logger.warning(self._db_fail_msg_tpl.format(job=job_obj.id, operation="dequeue"))
                 logger.warning(e)
                 if attempt + 1 < self.n_retries:
+                    close_old_connections()
                     time.sleep(1)
         if on_failure is not None:
             on_failure()
@@ -774,6 +775,7 @@ class JobQueue:
                 logger.warning(self._db_fail_msg_tpl.format(job=getattr(job_obj, "id", "unknown"), operation=operation))
                 logger.warning(e)
                 if attempt + 1 < self.n_retries:
+                    close_old_connections()
                     time.sleep(1)
         if on_failure is not None:
             on_failure()
@@ -920,6 +922,7 @@ class JobQueue:
             except Exception as e:
                 logger.warning(f"Failed to query dependent job status for job id {job_id}")
                 logger.warning(e)
+                close_old_connections()
                 time.sleep(1)
         return None
 

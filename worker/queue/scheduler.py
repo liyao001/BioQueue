@@ -2,7 +2,7 @@
 import logging
 import time
 
-from django.db import connections
+from django.db import close_old_connections, connections
 from django.db.utils import DatabaseError, InterfaceError, OperationalError
 
 from worker import bases
@@ -96,6 +96,10 @@ def run_worker_main(n_retries=3, slave=None, schedule=None, predict=None):
 
     while True:
         try:
+            # The calls below log and swallow their own DB errors, so a dropped
+            # connection never reaches the except clause. Drop a broken or
+            # expired connection here so this tick reconnects.
+            close_old_connections()
             _kick_archive_builder()
             settings = bases.get_all_config()
             job_queue.refresh_runtime_settings(settings)

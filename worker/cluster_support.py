@@ -5,6 +5,7 @@ import numbers
 import os
 import time
 
+from django.db import close_old_connections
 from django.utils import timezone
 
 from QueueDB.models import _JS_RESOURCELOCK, _JS_RUNNING, _JS_WAITING, Job, Training
@@ -270,6 +271,9 @@ def _watch_cluster_job(
     pending_tag,
 ):
     while True:
+        # A cluster job can run for hours. The DB helpers below swallow their
+        # errors, so drop a broken connection on each poll to reconnect.
+        close_old_connections()
         if time.time() - started > poll_limit:
             logger.error("cluster job %s exceeded poll window (%ss)", cluster_id, poll_limit)
             _release_status_watch(cluster_model, cluster_id, extras)

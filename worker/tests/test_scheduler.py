@@ -731,6 +731,26 @@ class JobQueueMaintenanceTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(failures, [1])
 
+    def test_save_retry_drops_broken_connection_before_next_attempt(self):
+        queue = _queue(n_retries=2)
+        calls = []
+
+        class FlakyJob:
+            id = 8
+
+            def save(self):
+                calls.append("save")
+                if calls.count("save") == 1:
+                    raise RuntimeError("connection already closed")
+
+        with patch("worker.queue.job_queue.time.sleep"), patch("worker.queue.job_queue.logger"), patch(
+            "worker.queue.job_queue.close_old_connections",
+            side_effect=lambda: calls.append("heal"),
+        ):
+            ok = queue._save_job_with_retries(FlakyJob(), "update")
+        self.assertTrue(ok)
+        self.assertEqual(calls, ["save", "heal", "save"])
+
     def test_retry_failed_tasks_runs_and_clears(self):
         queue = _queue()
         seen = []
@@ -787,3 +807,44 @@ class JobQueueMaintenanceTests(unittest.TestCase):
             queue._launch_step_thread(job)
         self.assertTrue(job.steps[0].is_running)
         self.assertIn((1, 0), queue.running_table)
+
+
+class MainLoopConnectionTests(unittest.TestCase):
+    def setUp(self):
+        if JobQueue is None:
+            raise unittest.SkipTest("worker django deps unavailable: %s" % _DJANGO_ERR)
+
+    def test_each_tick_drops_broken_connection_before_db_work(self):
+        # The queue methods swallow their own DB errors, so the loop must
+        # heal the connection itself at the top of every tick.
+        from worker.queue import scheduler
+
+        events = []
+        queue = MagicMock()
+        queue.is_queue_locked = False
+        queue.queued_jobs_snapshot.return_value = {}
+        queue.pick_next_job.return_value = (None, False)
+        queue.fetch_jobs.side_effect = lambda: events.append("fetch")
+        settings = {"env": {"workspace": ".", "log": ".", "max_job": 1}, "cluster": {"type": ""}}
+        ticks = []
+
+        def sleep(_seconds):
+            ticks.append(1)
+            if len(ticks) >= 2:
+                raise KeyboardInterrupt
+
+        with patch.object(scheduler, "JobQueue", return_value=queue), patch.object(
+            scheduler, "resolve_slave", return_value=None
+        ), patch.object(scheduler, "_kick_archive_builder"), patch.object(
+            scheduler, "close_old_connections", side_effect=lambda: events.append("heal")
+        ), patch.object(scheduler.time, "sleep", side_effect=sleep), patch.object(
+            scheduler, "bases"
+        ) as bases:
+            bases.get_all_config.return_value = settings
+            bases.get_init_resource.return_value = (1, 1, 1, 1)
+            bases.get_cpu_available.return_value = 1
+            bases.get_memo_usage_available.return_value = (1, 1)
+            bases.get_disk_free.return_value = 1
+            with self.assertRaises(KeyboardInterrupt):
+                scheduler.run_worker_main()
+        self.assertEqual(events, ["heal", "fetch", "heal", "fetch"])
