@@ -414,7 +414,10 @@ def build_parser():
     parser = argparse.ArgumentParser(
         prog="bioqueue",
         description="Set up and run BioQueue (web app and worker).",
-        epilog="With no command, BioQueue sets itself up on first run and then starts.",
+        epilog=(
+            "With no command, BioQueue sets itself up on first run and then starts. "
+            "'bioqueue api --help' lists commands that call a running server's agent API."
+        ),
     )
     parser.add_argument(
         "command",
@@ -445,6 +448,12 @@ def build_parser():
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] == "api":
+        # Client for a running server. It needs no config and no Django.
+        from BioQueue.api_client import main as api_main
+
+        return api_main(argv[1:])
     args = build_parser().parse_args(argv)
     dispatch = {
         "up": cmd_up,

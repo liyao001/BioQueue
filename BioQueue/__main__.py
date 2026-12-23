@@ -1,3 +1,3 @@
 from BioQueue.cli import main
 
-main()
+raise SystemExit(main())

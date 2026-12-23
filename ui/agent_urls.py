@@ -25,4 +25,5 @@ urlpatterns = [
     path("protocols/<int:pk>/", agent.protocol_detail, name="protocol_detail"),
     path("workspaces/", agent.workspaces, name="workspaces"),
     path("runners/", agent.runners, name="runners"),
+    path("environments/", agent.environments, name="environments"),
 ]

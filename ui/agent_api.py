@@ -703,6 +703,43 @@ def list_runners(user):
     }
 
 
+def list_environments(user, params):
+    """Environments a protocol step's ``env`` can name: this account's and public ones.
+
+    ``used_by_name`` marks the row an ``env`` name resolves to for a protocol
+    this account owns or imports: this account's row of that name, else the
+    only public row of that name. A public row hidden by an owned one, or one
+    of several public rows sharing a name, is false. It is worked out over
+    every visible row, so a ``q`` that hides the owned row does not move it.
+    """
+    owner_id = delegate_for(user).id
+    rows = list(services.search_environments(user, params.get("q")))
+    by_name = {}
+    for row in services.visible_environments(user).filter(name__in={row.name for row in rows}):
+        by_name.setdefault(row.name, []).append(row)
+    chosen = set()
+    for group in by_name.values():
+        own = [row for row in group if row.user_id == owner_id]
+        choices = own or [row for row in group if row.user_id is None]
+        if len(choices) == 1:
+            chosen.add(choices[0].pk)
+    return {
+        "environments": [
+            {
+                "id": row.id,
+                "name": row.name,
+                "ve_type": row.ve_type,
+                "value": row.value,
+                "activation_command": row.activation_command or "",
+                "recipe": row.recipe or "",
+                "owned": row.user_id == owner_id,
+                "used_by_name": row.pk in chosen,
+            }
+            for row in rows
+        ]
+    }
+
+
 def discovery():
     return {
         "name": "BioQueue agent API",
@@ -773,5 +810,10 @@ def discovery():
             {"method": "GET", "path": "/api/v1/workspaces/", "description": "Workspaces this account can assign."},
             {"method": "POST", "path": "/api/v1/workspaces/", "description": "Create a workspace with a name and an optional description."},
             {"method": "GET", "path": "/api/v1/runners/", "description": "Named runners. SSH details are not included."},
+            {
+                "method": "GET",
+                "path": "/api/v1/environments/",
+                "description": "Environments a protocol step's env can name, this account's and public ones. Optional q filters by text. used_by_name marks the row a name resolves to in a protocol this account owns or imports.",
+            },
         ],
     }

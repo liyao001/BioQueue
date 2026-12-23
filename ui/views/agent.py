@@ -20,6 +20,7 @@ from ..agent_api import (
     import_protocol_document,
     job_graph,
     job_payload,
+    list_environments,
     list_job_outputs,
     list_jobs,
     list_protocols,
@@ -309,3 +310,11 @@ def runners(request):
     if rejected:
         return rejected
     return JsonResponse(list_runners(request.agent_user))
+
+
+@agent_api
+def environments(request):
+    rejected = _method(request, ("GET",))
+    if rejected:
+        return rejected
+    return JsonResponse(list_environments(request.agent_user, request.GET))
