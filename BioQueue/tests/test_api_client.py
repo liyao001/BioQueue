@@ -8,7 +8,15 @@ from unittest import mock
 from urllib import error as urlerror
 
 from BioQueue import api_client
-from BioQueue.api_client import ApiError, Client, collect_pages, main, wait_for_jobs
+from BioQueue.api_client import main
+from BioQueue.client import (
+    BioQueueError,
+    Transport,
+    UsageError,
+    _NoRedirect,
+    collect_pages,
+    wait_for_jobs,
+)
 
 
 def _headers(values):
@@ -67,7 +75,7 @@ class FakeOpener:
 
 def make_client(*outcomes, retries=3):
     opener = FakeOpener(*outcomes)
-    client = Client("http://bq.test:8000/", "secret-token", retries=retries, opener=opener, sleep=lambda _s: None)
+    client = Transport("http://bioq.test:8000/", "secret-token", retries=retries, opener=opener, sleep=lambda _s: None)
     return client, opener
 
 
@@ -80,19 +88,19 @@ def run(argv, client):
 
 class UrlTests(unittest.TestCase):
     def setUp(self):
-        self.client = Client("http://bq.test:8000/", "t")
+        self.client = Transport("http://bioq.test:8000/", "t")
 
     def test_paths_get_the_api_prefix_and_a_trailing_slash(self):
-        self.assertEqual(self.client.url("jobs"), "http://bq.test:8000/api/v1/jobs/")
-        self.assertEqual(self.client.url("/api/v1/jobs/12"), "http://bq.test:8000/api/v1/jobs/12/")
-        self.assertEqual(self.client.url(""), "http://bq.test:8000/api/v1/")
+        self.assertEqual(self.client.url("jobs"), "http://bioq.test:8000/api/v1/jobs/")
+        self.assertEqual(self.client.url("/api/v1/jobs/12"), "http://bioq.test:8000/api/v1/jobs/12/")
+        self.assertEqual(self.client.url(""), "http://bioq.test:8000/api/v1/")
 
     def test_query_values_are_encoded_and_none_is_dropped(self):
         url = self.client.url("jobs/files?name=a b", {"workspace": 4, "status": None, "flag": True})
-        self.assertEqual(url, "http://bq.test:8000/api/v1/jobs/files/?name=a+b&workspace=4&flag=1")
+        self.assertEqual(url, "http://bioq.test:8000/api/v1/jobs/files/?name=a+b&workspace=4&flag=1")
 
     def test_full_urls_are_refused(self):
-        with self.assertRaises(api_client.UsageError):
+        with self.assertRaises(UsageError):
             self.client.url("http://elsewhere/api/v1/jobs/")
 
 
@@ -112,7 +120,7 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(response.data["job"]["id"], 7)
         keys = [req.get_header("Idempotency-key") for req in opener.requests]
         self.assertEqual(len(keys), 2)
-        self.assertTrue(keys[0].startswith("cli-"))
+        self.assertTrue(keys[0].startswith("auto-"))
         self.assertEqual(keys[0], keys[1])
 
     def test_in_progress_conflict_waits_and_asks_again(self):
@@ -127,7 +135,7 @@ class RequestTests(unittest.TestCase):
         client, opener = make_client((503, "busy"), (200, {"ok": True}))
         self.assertEqual(client.get("jobs/"), {"ok": True})
         client, opener = make_client((400, {"error": "job_name is required."}))
-        with self.assertRaises(ApiError) as caught:
+        with self.assertRaises(BioQueueError) as caught:
             client.post("jobs/", {})
         self.assertEqual(caught.exception.status, 400)
         self.assertEqual(str(caught.exception), "job_name is required.")
@@ -135,22 +143,22 @@ class RequestTests(unittest.TestCase):
 
     def test_retries_stop_at_the_limit(self):
         client, opener = make_client(*[urlerror.URLError("down")] * 3, retries=2)
-        with self.assertRaises(ApiError) as caught:
+        with self.assertRaises(BioQueueError) as caught:
             client.get("jobs/")
         self.assertEqual(caught.exception.status, 0)
         self.assertEqual(len(opener.requests), 3)
 
     def test_redirects_are_not_followed(self):
-        handler = api_client._NoRedirect()
+        handler = _NoRedirect()
         self.assertIsNone(handler.redirect_request(None, None, 302, "Found", {}, "https://elsewhere/"))
-        client, _opener = make_client((302, "", {"Location": "https://bq.test/api/v1/jobs/"}))
-        with self.assertRaises(ApiError) as caught:
+        client, _opener = make_client((302, "", {"Location": "https://bioq.test/api/v1/jobs/"}))
+        with self.assertRaises(BioQueueError) as caught:
             client.get("jobs/")
         self.assertIn("BIOQUEUE_URL", str(caught.exception))
 
     def test_unauthorized_explains_where_the_key_is(self):
         client, _opener = make_client((401, {"error": "Missing or invalid Bearer token."}))
-        with self.assertRaises(ApiError) as caught:
+        with self.assertRaises(BioQueueError) as caught:
             client.get("jobs/")
         self.assertIn("Account page", str(caught.exception))
 
@@ -185,7 +193,9 @@ class WaitTests(unittest.TestCase):
             (200, {"job": {"id": 1, "status": -3}}),
         )
         seen = []
-        jobs, timed_out = wait_for_jobs(client, [1, 2], interval=0, notify=seen.append, sleep=lambda _s: None)
+        jobs, timed_out = wait_for_jobs(
+            client, [1, 2], interval=0, notify=lambda job, _jobs: job and seen.append(job), sleep=lambda _s: None
+        )
         self.assertFalse(timed_out)
         self.assertEqual([job["status"] for job in jobs], [-3, -1])
         self.assertEqual(len(seen), 3)

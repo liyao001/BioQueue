@@ -14,8 +14,9 @@ from http.client import HTTPMessage
 from urllib import error as urlerror
 from urllib.parse import urlsplit
 
-from BioQueue.api_client import EXIT_FAILED, EXIT_OK, EXIT_PARTIAL, Client, main
-from QueueDB.models import Job, JobStatus, Profile
+from BioQueue.api_client import EXIT_FAILED, EXIT_OK, EXIT_PARTIAL, main
+from BioQueue.client import Transport
+from QueueDB.models import Job, JobStatus, Profile, VirtualEnvironment
 
 from . import Ui3TestCase
 
@@ -69,7 +70,7 @@ class BioqueueApiCliTests(Ui3TestCase):
         super().setUp()
         self.opener = DjangoOpener(self.client)
         token = Profile.objects.get(user=self.user).api_key
-        self.api = Client("http://testserver", token, opener=self.opener, sleep=lambda _s: None)
+        self.api = Transport("http://testserver", token, opener=self.opener, sleep=lambda _s: None)
 
     def run_cli(self, *argv, client=None):
         out, err = io.StringIO(), io.StringIO()
@@ -95,7 +96,7 @@ class BioqueueApiCliTests(Ui3TestCase):
         code, second, err = self.run_cli(*argv)
         self.assertEqual(code, EXIT_OK)
         self.assertEqual(second["job"]["id"], first["job"]["id"])
-        self.assertIn("Replayed", err)
+        self.assertIn("already did this", err)
         self.assertEqual(Job.objects.filter(job_name="liver_rep1").count(), 1)
 
     def test_list_all_pages_summary_and_one_job(self):
@@ -175,7 +176,7 @@ class BioqueueApiCliTests(Ui3TestCase):
         self.assertIsNone(payload)
         self.assertEqual(json.loads(err)["status"], 404)
 
-        wrong = Client("http://testserver", "not-a-key", opener=self.opener, sleep=lambda _s: None)
+        wrong = Transport("http://testserver", "not-a-key", opener=self.opener, sleep=lambda _s: None)
         code, _payload, err = self.run_cli("jobs", client=wrong)
         self.assertEqual(code, EXIT_FAILED)
         self.assertIn("Account page", err)
@@ -193,3 +194,44 @@ class BioqueueApiCliTests(Ui3TestCase):
         self.assertEqual(code, EXIT_OK, err)
         self.assertEqual(imported["protocol"]["name"], "trim-reads")
         self.assertEqual(len(set(self.opener.keys)), 2)
+
+    def test_environments(self):
+        VirtualEnvironment.objects.create(name="analysis", value="analysis", user=self.user)
+        VirtualEnvironment.objects.create(name="r-env", ve_type="venv", value="/opt/r", user=None)
+        code, payload, err = self.run_cli("environments", "-q", "analysis")
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertEqual([row["name"] for row in payload["environments"]], ["analysis"])
+        self.assertTrue(payload["environments"][0]["used_by_name"])
+
+    def test_status_lists_and_workspace_names_filter_on_the_server(self):
+        other = self.workspace.__class__.objects.create(name="other", user=self.user)
+        self.make_job(job_name="failed-here", status=JobStatus.WRONG, workspace=self.workspace)
+        self.make_job(job_name="stopped-here", status=JobStatus.INTERRUPTED, workspace=self.workspace)
+        self.make_job(job_name="done-here", status=JobStatus.FINISHED, workspace=self.workspace)
+        self.make_job(job_name="failed-elsewhere", status=JobStatus.WRONG, workspace=other)
+        code, listed, err = self.run_cli("jobs", "--status=-3,2", "--workspace", "ws1", "--all")
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertEqual(sorted(row["job_name"] for row in listed["jobs"]), ["failed-here", "stopped-here"])
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as caught:
+            main(["summary", "--workspace", "missing"], out=io.StringIO(), client=self.api)
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("was not found", err.getvalue())
+
+    def test_download_into_an_existing_folder(self):
+        job = self.make_job(job_name="files")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = os.path.join(tmp, str(self.user.id), "results")
+            os.makedirs(folder)
+            with open(os.path.join(folder, "counts.txt"), "w", encoding="utf-8") as handle:
+                handle.write("gene\t1\n")
+            job.run_dir = tmp
+            job.result = "results"
+            job.save(update_fields=["run_dir", "result"])
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir)
+            code, saved, err = self.run_cli("download", str(job.id), "counts.txt", "-o", out_dir, "--force")
+            self.assertEqual(code, EXIT_OK, err)
+            self.assertEqual(saved["saved"], os.path.join(out_dir, "counts.txt"))
+            self.assertEqual(saved["size"], 7)

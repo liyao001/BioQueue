@@ -8,7 +8,7 @@ from django.test import RequestFactory
 from django.urls import reverse
 from django.utils import timezone
 
-from QueueDB.models import ApiIdempotency, Job, Profile, Slave
+from QueueDB.models import ApiIdempotency, Job, Profile, Slave, VirtualEnvironment
 from ui.agent_api import _request_hash
 
 from . import Ui3TestCase
@@ -375,6 +375,43 @@ class AgentApiTests(Ui3TestCase):
         self.client.post(reverse("ui3:account"), {"section": "agent_token"})
         self.assertEqual(Profile.objects.get(user=lab).api_key, lab_key)
         self.assertNotEqual(Profile.objects.get(user=self.user).api_key, profile.api_key)
+
+    def test_environments_list_owned_and_public_rows_and_mark_the_one_a_name_uses(self):
+        VirtualEnvironment.objects.create(name="analysis", value="analysis-own", recipe="fastp", user=self.user)
+        VirtualEnvironment.objects.create(name="analysis", value="analysis-public", user=None)
+        VirtualEnvironment.objects.create(name="r-env", ve_type="venv", value="/opt/r", user=None)
+        VirtualEnvironment.objects.create(name="dup", value="a", user=None)
+        VirtualEnvironment.objects.create(name="dup", value="b", user=None)
+        VirtualEnvironment.objects.create(name="bobs-env", value="secret", user=self.other)
+
+        response = self.client.get(reverse("agent_api:environments"), **self.auth())
+        self.assertEqual(response.status_code, 200)
+        rows = response.json()["environments"]
+        by_value = {row["value"]: row for row in rows}
+        self.assertNotIn("secret", by_value)
+        self.assertTrue(by_value["analysis-own"]["owned"])
+        self.assertTrue(by_value["analysis-own"]["used_by_name"])
+        self.assertEqual(by_value["analysis-own"]["recipe"], "fastp")
+        self.assertFalse(by_value["analysis-public"]["owned"])
+        self.assertFalse(by_value["analysis-public"]["used_by_name"])
+        self.assertTrue(by_value["/opt/r"]["used_by_name"])
+        self.assertEqual(by_value["/opt/r"]["ve_type"], "venv")
+        self.assertFalse(by_value["a"]["used_by_name"])
+        self.assertFalse(by_value["b"]["used_by_name"])
+
+        filtered = self.client.get(reverse("agent_api:environments"), {"q": "venv"}, **self.auth())
+        self.assertEqual([row["name"] for row in filtered.json()["environments"]], ["r-env"])
+
+        hidden = self.client.get(reverse("agent_api:environments"), {"q": "analysis-public"}, **self.auth())
+        rows = hidden.json()["environments"]
+        self.assertEqual([row["value"] for row in rows], ["analysis-public"])
+        self.assertFalse(rows[0]["used_by_name"])
+
+        self.assertEqual(self.client.get(reverse("agent_api:environments")).status_code, 401)
+        posted = self.client.post(reverse("agent_api:environments"), data="{}", content_type="application/json", **self.auth())
+        self.assertEqual(posted.status_code, 405)
+        listed = self.client.get(reverse("agent_api:index"), **self.auth()).json()["endpoints"]
+        self.assertTrue(any(item["path"] == "/api/v1/environments/" for item in listed))
 
 
 class AgentTokenShapeTests(Ui3TestCase):

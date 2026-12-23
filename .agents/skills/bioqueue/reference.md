@@ -28,8 +28,11 @@ Base path `/api/v1/`. Header `Authorization: Bearer <api_key>`. Failures are `{"
 | GET | `/api/v1/workspaces/` | `workspaces` of `id`, `name` |
 | POST | `/api/v1/workspaces/` | 201 with `workspace` containing `id`, `name`, `description` |
 | GET | `/api/v1/runners/` | `runners` of `id`, `name`. No SSH fields |
+| GET | `/api/v1/environments/?q=` | `environments` of `id`, `name`, `ve_type`, `value`, `activation_command`, `recipe`, `owned`, `used_by_name` |
 
 List filters match the job monitor: `q`, `status`, `protocol`, `workspace`, `job_name`, `scope` (`own`, `shared`, `all`), `page`, `page_size` (max 100).
+
+The environment list holds this account's environments and public ones. `q` matches text in the name, type, value, or recipe. In a protocol this account owns or imports, a step's `env` name resolves to this account's row of that name, otherwise to the only public row of that name; that row has `used_by_name: true`. A name with several public rows and no owned row resolves to none, so every row of it is false. The flag is worked out over every visible row, so `q` does not change it. A public protocol resolves its names among public rows only.
 
 Use numeric workspace and protocol IDs in list filters. The summary and file check use the same filters and read scope. A summary ignores pagination. Each group has `status`, `status_label`, `runner`, `runner_name`, and `count`. An unassigned job has runner `null`.
 
@@ -249,10 +252,11 @@ Longer template rules are in `docs/protocol-templates.md`.
 | `dag ID [--up N] [--down N] [--max-nodes N]` | `GET /api/v1/jobs/<id>/dag/` |
 | `protocols`, `protocol ID`, `import FILE` | `GET /api/v1/protocols/`, `.../<id>/`, `POST .../import/` |
 | `workspaces`, `create-workspace NAME [--description]`, `runners` | `GET`/`POST /api/v1/workspaces/`, `GET /api/v1/runners/` |
+| `environments [-q TEXT]` | `GET /api/v1/environments/` |
 | `wait ID... [--interval S] [--timeout S] [--quiet]` | Polls `GET /api/v1/jobs/<id>/` |
 | `get PATH [-Q NAME=VALUE] [--all]`, `post PATH [-d JSON] [--key KEY]` | Any path under `/api/v1/` |
 
-Filters are `--status`, `--workspace`, `--protocol`, `-q/--search`, `--job-name`, and `--scope`. Every POST command takes `--key`; without it a new key is made per call and reused only for that call's retries. `--all` merges every page into one list and drops the paging fields. Exit status is 0 success, 1 failure, 2 bad arguments, 3 partial, 4 `wait` timeout. Dropped connections and 502/503/504 are retried `--retries` times (default 3), and a 409 for a key still in progress is waited out.
+Filters are `--status`, `--workspace`, `--protocol`, `-q/--search`, `--job-name`, and `--scope`. `--status` takes a name (`failed`) or number, or several separated by commas (`-3,2`). `--workspace` and `--protocol` take an id or an exact unique name; the command looks the name up and sends the id, because the server filters by id only. Every POST command takes `--key`; without it a new key is made per call and reused only for that call's retries. `--all` merges every page into one list and drops the paging fields. Exit status is 0 success, 1 failure, 2 bad arguments, 3 partial, 4 `wait` timeout. Dropped connections and 502/503/504 are retried `--retries` times (default 3). A 409 for a key still in progress is asked again every 5 seconds for up to about two minutes, the time after which the server lets a retry take over an abandoned request. If it still fails, the error names the key so you can run the same command later with `--key`.
 
 ## Shell
 

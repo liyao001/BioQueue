@@ -17,256 +17,38 @@ one for this call and reuses it when it retries a dropped connection, so a
 retry never creates a second job. Pass ``--key`` with a stable name (such as
 ``liver-rep1``) to make a repeated command replay the first response.
 
-This module uses only the standard library and does not load Django.
+The requests are built by ``BioQueue.client``, the Python library for the
+same API. Both use only the standard library and do not load Django.
 """
 
 import argparse
 import json
 import os
 import sys
-import time
-import uuid
-from urllib import error as urlerror
-from urllib import parse, request
 
-DEFAULT_URL = "http://127.0.0.1:8000"
-API_PREFIX = "/api/v1/"
-TOKEN_HELP = (
-    "Set BIOQUEUE_TOKEN (or BIOQUEUE_TOKEN_FILE) to the API key shown on the "
-    "Account page (/ui/account/)."
+from BioQueue.client import (
+    DEFAULT_URL,
+    FINISHED,
+    STATUS_LABELS,
+    BioQueueClient,
+    BioQueueError,
+    TargetExists,
+    Transport,
+    UsageError,
+    collect_pages,
+    edit_body,
+    read_token,
+    ref,
+    rerun_body,
+    submit_body,
+    wait_for_jobs,
 )
-
-STATUS_LABELS = {
-    -3: "Failed",
-    -2: "Waiting for resources",
-    -1: "Finished",
-    0: "Waiting",
-    1: "Running",
-    2: "Interrupted",
-}
-FINISHED = -1
-TERMINAL = {-1, -3, 2}
 
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_USAGE = 2
 EXIT_PARTIAL = 3
 EXIT_TIMEOUT = 4
-
-RETRY_STATUSES = {502, 503, 504}
-IN_PROGRESS = "already in progress"
-
-
-class ApiError(Exception):
-    """A request that failed. ``status`` is 0 when no response arrived."""
-
-    def __init__(self, message, status=0, body=None, key=""):
-        super().__init__(message)
-        self.status = status
-        self.body = body
-        self.key = key
-
-
-class UsageError(Exception):
-    pass
-
-
-class _NoRedirect(request.HTTPRedirectHandler):
-    """Refuse redirects so the bearer token never follows one to another host."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-class Response:
-    def __init__(self, status, headers, data):
-        self.status = status
-        self.headers = headers
-        self.data = data
-
-
-class Client:
-    def __init__(self, base_url, token, timeout=60.0, retries=3, opener=None, sleep=time.sleep):
-        self.base_url = (base_url or DEFAULT_URL).rstrip("/")
-        self.token = token
-        self.timeout = timeout
-        self.retries = max(0, retries)
-        self.opener = opener or request.build_opener(_NoRedirect)
-        self.sleep = sleep
-
-    def url(self, path, query=None):
-        path = (path or "").strip()
-        if path.startswith(("http://", "https://")):
-            raise UsageError("Give an API path such as jobs/ rather than a full URL.")
-        path = path.lstrip("/")
-        if path.startswith(API_PREFIX.lstrip("/")):
-            path = path[len(API_PREFIX) - 1:]
-        path, _, inline = path.partition("?")
-        if path and not path.endswith("/"):
-            path += "/"
-        pairs = parse.parse_qsl(inline, keep_blank_values=True)
-        for name, value in (query or {}).items():
-            if value is None:
-                continue
-            if isinstance(value, bool):
-                value = "1" if value else "0"
-            pairs.append((name, str(value)))
-        url = self.base_url + API_PREFIX + path
-        if pairs:
-            url += "?" + parse.urlencode(pairs)
-        return url
-
-    def call(self, method, path, query=None, body=None, key=None, raw_body=None, stream=False):
-        """Send one request and return a ``Response``.
-
-        Dropped connections and 502/503/504 are retried. A POST is retried
-        with the same idempotency key, and a 409 for a key still in progress
-        waits and asks again.
-        """
-        if not self.token:
-            raise ApiError("No API token. " + TOKEN_HELP)
-        headers = {"Authorization": "Bearer " + self.token, "Accept": "application/json"}
-        data = None
-        if raw_body is not None:
-            data = raw_body if isinstance(raw_body, bytes) else raw_body.encode("utf-8")
-            headers["Content-Type"] = "text/tab-separated-values; charset=utf-8"
-        elif body is not None:
-            data = json.dumps(body).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        if method == "POST":
-            key = key or "cli-" + uuid.uuid4().hex
-            headers["Idempotency-Key"] = key
-        url = self.url(path, query)
-        attempt = 0
-        while True:
-            try:
-                return self._send(method, url, data, headers, stream)
-            except ApiError as exc:
-                exc.key = key or ""
-                retry = attempt < self.retries and (
-                    exc.status == 0
-                    or exc.status in RETRY_STATUSES
-                    or (exc.status == 409 and IN_PROGRESS in str(exc))
-                )
-                if not retry:
-                    raise
-            attempt += 1
-            self.sleep(min(2 ** (attempt - 1), 30))
-
-    def _send(self, method, url, data, headers, stream):
-        req = request.Request(url, data=data, headers=headers, method=method)
-        try:
-            handle = self.opener.open(req, timeout=self.timeout)
-        except urlerror.HTTPError as exc:
-            raise _http_error(exc) from None
-        except (urlerror.URLError, OSError) as exc:
-            reason = getattr(exc, "reason", exc)
-            raise ApiError("Cannot reach %s: %s" % (self.base_url, reason)) from None
-        if stream:
-            return Response(handle.status, handle.headers, handle)
-        try:
-            with handle:
-                content = handle.read()
-        except OSError as exc:
-            raise ApiError("Lost the connection to %s while reading the response: %s" % (self.base_url, exc)) from None
-        return Response(handle.status, handle.headers, _decode(handle.headers, content))
-
-    def get(self, path, query=None):
-        return self.call("GET", path, query=query).data
-
-    def post(self, path, body=None, key=None):
-        return self.call("POST", path, body=body if body is not None else {}, key=key)
-
-
-def _decode(headers, content):
-    kind = (headers.get("Content-Type") or "").split(";")[0].strip().lower()
-    if kind == "application/json":
-        try:
-            return json.loads(content.decode("utf-8"))
-        except ValueError:
-            pass
-    return content.decode("utf-8", errors="replace")
-
-
-def _http_error(exc):
-    status = exc.code
-    try:
-        content = exc.read()
-    except Exception:
-        content = b""
-    body = _decode(exc.headers or {}, content) if content else None
-    if 300 <= status < 400:
-        target = (exc.headers or {}).get("Location", "")
-        message = "The server redirected to %s. Check BIOQUEUE_URL (http or https, host, and port)." % (
-            target or "another address"
-        )
-    elif isinstance(body, dict) and body.get("error"):
-        message = str(body["error"])
-    else:
-        message = "HTTP %s" % status
-    if status == 401:
-        message += " " + TOKEN_HELP
-    return ApiError(message, status=status, body=body)
-
-
-def collect_pages(client, path, query, list_key=None):
-    """Follow ``page``/``has_next`` or ``offset``/``next_offset`` to the end.
-
-    ``list_key`` names the list to merge. Without it, ``jobs`` or ``items``
-    is used, whichever the first page has.
-    """
-    query = dict(query or {})
-    rows = []
-    while True:
-        payload = client.get(path, query)
-        if not isinstance(payload, dict):
-            return payload
-        if list_key is None:
-            list_key = next((name for name in ("jobs", "items") if isinstance(payload.get(name), list)), None)
-            if list_key is None:
-                return payload
-        rows.extend(payload.get(list_key) or [])
-        if payload.get("has_next"):
-            query["page"] = int(payload.get("page") or query.get("page") or 1) + 1
-            continue
-        if payload.get("has_more") and "next_offset" in payload:
-            next_offset = int(payload.get("next_offset") or 0)
-            if next_offset <= int(query.get("offset") or 0):
-                break
-            query["offset"] = next_offset
-            continue
-        break
-    merged = {key: value for key, value in payload.items() if key not in (
-        list_key, "page", "page_size", "has_next", "has_more", "offset", "limit", "next_offset",
-    )}
-    merged[list_key] = rows
-    merged.setdefault("total", len(rows))
-    return merged
-
-
-def wait_for_jobs(client, ids, interval=5.0, timeout=None, notify=None, clock=time.monotonic, sleep=time.sleep):
-    """Poll until every job reaches Finished, Failed, or Interrupted.
-
-    Returns ``(jobs, timed_out)``. ``jobs`` holds the latest record per id in
-    the order given. ``notify(job)`` is called whenever a status changes.
-    """
-    started = clock()
-    latest = {}
-    pending = list(dict.fromkeys(ids))
-    while True:
-        for job_id in list(pending):
-            job = client.get("jobs/%s/" % job_id)["job"]
-            previous = latest.get(job_id)
-            latest[job_id] = job
-            if notify and (previous is None or previous.get("status") != job.get("status")):
-                notify(job)
-            if job.get("status") in TERMINAL:
-                pending.remove(job_id)
-        if not pending:
-            return [latest[i] for i in dict.fromkeys(ids)], False
-        if timeout is not None and clock() - started + interval > timeout:
-            return [latest[i] for i in dict.fromkeys(ids)], True
-        sleep(interval)
 
 
 # Command-line arguments ---------------------------------------------------
@@ -298,13 +80,6 @@ def _json_arg(value, label):
         raise UsageError("%s is not valid JSON: %s" % (label, exc)) from None
 
 
-def _id_or_name(value):
-    """Send digits as a number so the API treats them as an id."""
-    if value is None:
-        return None
-    return int(value) if value.isdigit() else value
-
-
 def _pairs(values):
     query = {}
     for item in values or []:
@@ -315,29 +90,11 @@ def _pairs(values):
     return query
 
 
-def _filters(args):
-    return {
-        "q": args.search,
-        "status": args.status,
-        "protocol": args.protocol,
-        "workspace": args.workspace,
-        "job_name": args.job_name,
-        "scope": args.scope,
-    }
-
-
-def _token():
-    token = os.environ.get("BIOQUEUE_TOKEN", "").strip()
-    if token:
-        return token
-    path = os.environ.get("BIOQUEUE_TOKEN_FILE", "").strip()
-    if path:
-        try:
-            with open(os.path.expanduser(path), encoding="utf-8") as handle:
-                return handle.read().strip()
-        except OSError as exc:
-            raise ApiError("Cannot read BIOQUEUE_TOKEN_FILE: %s" % (exc.strerror or exc)) from None
-    return ""
+def _filters(client, args):
+    """The server filters by numeric ids, so workspace and protocol names are looked up."""
+    return BioQueueClient(transport=client)._filters(
+        args.status, args.workspace, args.protocol, args.search, args.job_name, args.scope
+    )
 
 
 def _print_json(payload, out):
@@ -373,7 +130,7 @@ def cmd_post(client, args, out):
 
 
 def cmd_jobs(client, args, out):
-    query = _filters(args)
+    query = _filters(client, args)
     query["page"] = args.page
     query["page_size"] = args.page_size or (100 if args.all else None)
     _print_json(_pages(client, args, "jobs/", query, "jobs"), out)
@@ -384,29 +141,28 @@ def cmd_job(client, args, out):
 
 
 def cmd_summary(client, args, out):
-    _print_json(client.get("jobs/summary/", _filters(args)), out)
+    _print_json(client.get("jobs/summary/", _filters(client, args)), out)
 
 
 def cmd_check_file(client, args, out):
-    query = _filters(args)
+    query = _filters(client, args)
     query.update(name=args.name, page=args.page, page_size=args.page_size or (100 if args.all else None))
     _print_json(_pages(client, args, "jobs/files/", query, "jobs"), out)
 
 
 def cmd_submit(client, args, out):
-    body = {"job_name": args.name, "protocol": _id_or_name(args.protocol)}
-    optional = {
-        "input_file": args.input,
-        "parameter": args.parameter,
-        "workspace": _id_or_name(args.workspace),
-        "runner": _id_or_name(args.runner),
-        "comments": args.comments,
-        "array_setting": args.array,
-        "sample_sheet": _text(args.sample_sheet),
-    }
-    body.update({name: value for name, value in optional.items() if value is not None})
-    if args.gpu:
-        body["is_gpu_job"] = True
+    body = submit_body(
+        args.name,
+        args.protocol,
+        inputs=args.input,
+        parameters=args.parameter,
+        workspace=args.workspace,
+        runner=args.runner,
+        comments=args.comments,
+        array=args.array,
+        sample_sheet=_text(args.sample_sheet),
+        gpu=args.gpu,
+    )
     return _posted(client.call("POST", "jobs/", body=body, key=args.key), out)
 
 
@@ -414,9 +170,9 @@ def cmd_batch(client, args, out):
     tsv = _text("-" if args.file == "-" else "@" + args.file)
     body = {"tsv": tsv, "compact": bool(args.compact)}
     if args.workspace is not None:
-        body["workspace"] = _id_or_name(args.workspace)
+        body["workspace"] = ref(args.workspace)
     if args.runner is not None:
-        body["runner"] = _id_or_name(args.runner)
+        body["runner"] = ref(args.runner)
     response = client.call("POST", "jobs/batch/", body=body, key=args.key)
     code = _posted(response, out)
     if response.status == 207:
@@ -426,17 +182,17 @@ def cmd_batch(client, args, out):
 
 
 def cmd_edit(client, args, out):
-    fields = {
-        "parameter": args.parameter,
-        "input_file": args.input,
+    given = {
+        "parameters": args.parameter,
+        "inputs": args.input,
         "comments": args.comments,
-        "array_setting": args.array,
+        "array": args.array,
         "sample_sheet": _text(args.sample_sheet),
     }
-    body = {name: value for name, value in fields.items() if value is not None}
-    if not body:
+    given = {name: value for name, value in given.items() if value is not None}
+    if not given:
         raise UsageError("Give at least one of --parameter, --input, --comments, --array, --sample-sheet.")
-    return _posted(client.call("POST", "jobs/%d/edit/" % args.id, body=body, key=args.key), out)
+    return _posted(client.call("POST", "jobs/%d/edit/" % args.id, body=edit_body(**given), key=args.key), out)
 
 
 def cmd_rerun(client, args, out):
@@ -445,9 +201,7 @@ def cmd_rerun(client, args, out):
             "--mode clean deletes the job's result folder for good, and later jobs that read it "
             "through {{History:...}} lose their inputs. Add --yes to confirm."
         )
-    body = {"mode": args.mode}
-    if args.from_step is not None:
-        body["from_step"] = args.from_step
+    body = rerun_body(args.mode, args.from_step)
     return _posted(client.call("POST", "jobs/%d/rerun/" % args.id, body=body, key=args.key), out)
 
 
@@ -466,7 +220,7 @@ def _assignment(field):
     def command(client, args, out):
         if args.clear == (args.value is not None):
             raise UsageError("Give a %s id or name, or --clear, but not both." % field)
-        value = None if args.clear else _id_or_name(args.value)
+        value = None if args.clear else ref(args.value)
         response = client.call("POST", "jobs/%d/%s/" % (args.id, field), body={field: value}, key=args.key)
         return _posted(response, out)
 
@@ -493,32 +247,19 @@ def cmd_files(client, args, out):
 
 
 def cmd_download(client, args, out):
-    target = args.output or os.path.basename(args.name.rstrip("/")) or "download"
-    if target != "-" and os.path.exists(target) and not args.force:
-        raise UsageError("%s already exists. Pass --force to overwrite or -o to choose a path." % target)
-    response = client.call("GET", "jobs/%d/files/download/" % args.id, query={"name": args.name}, stream=True)
-    handle = response.data
-    written = 0
-    with handle:
-        if target == "-":
-            sink = getattr(sys.stdout, "buffer", sys.stdout)
-            for chunk in iter(lambda: handle.read(1 << 20), b""):
-                sink.write(chunk)
-                written += len(chunk)
-            sink.flush()
-            return EXIT_OK
-        partial = target + ".part"
-        try:
-            with open(partial, "wb") as sink:
-                for chunk in iter(lambda: handle.read(1 << 20), b""):
-                    sink.write(chunk)
-                    written += len(chunk)
-            os.replace(partial, target)
-        except BaseException:
-            if os.path.exists(partial):
-                os.remove(partial)
-            raise
-    _print_json({"saved": os.path.abspath(target), "size": written}, out)
+    bioq = BioQueueClient(transport=client)
+    if args.output == "-":
+        sink = getattr(sys.stdout, "buffer", sys.stdout)
+        bioq.download(args.id, args.name, sink)
+        sink.flush()
+        return EXIT_OK
+    try:
+        saved = bioq.download(args.id, args.name, args.output, overwrite=args.force)
+    except TargetExists as exc:
+        raise UsageError("%s already exists. Pass --force to overwrite or -o to choose a path." % exc.path) from None
+    except IsADirectoryError as exc:
+        raise UsageError(str(exc)) from None
+    _print_json({"saved": saved, "size": os.path.getsize(saved)}, out)
     return EXIT_OK
 
 
@@ -558,8 +299,14 @@ def cmd_runners(client, args, out):
     _print_json(client.get("runners/"), out)
 
 
+def cmd_environments(client, args, out):
+    _print_json(client.get("environments/", {"q": args.search}), out)
+
+
 def cmd_wait(client, args, out):
-    def notify(job):
+    def notify(job, _jobs):
+        if job is None:
+            return
         status = job.get("status")
         _note("job %s %s: %s" % (job.get("id"), job.get("job_name") or "", STATUS_LABELS.get(status, status)))
 
@@ -587,15 +334,17 @@ def _show(payload, out):
 
 def _posted(response, out):
     _show(response.data, out)
-    if response.headers.get("Idempotency-Replayed") == "true":
-        _note("Replayed the stored response for this idempotency key; nothing new was done.")
+    if response.replayed_earlier_call:
+        _note("An earlier call with key %s already did this; this is its stored response." % response.key)
     return EXIT_OK
 
 
 def _add_filters(parser):
-    parser.add_argument("--status", help="Status value, e.g. -3 for failed")
-    parser.add_argument("--workspace", help="Workspace id")
-    parser.add_argument("--protocol", help="Protocol id")
+    parser.add_argument(
+        "--status", help="failed, finished, running, waiting, interrupted, or a number; several with commas"
+    )
+    parser.add_argument("--workspace", help="Workspace id or exact name")
+    parser.add_argument("--protocol", help="Protocol id or exact name")
     parser.add_argument("--search", "-q", help="Text search, as in the job monitor")
     parser.add_argument("--job-name", help="Job name filter")
     parser.add_argument("--scope", choices=("own", "shared", "all"), help="own (default), shared, or all")
@@ -751,6 +500,9 @@ def build_parser():
 
     add("runners", cmd_runners, "List runners")
 
+    command = add("environments", cmd_environments, "List environments a protocol step's env can name")
+    command.add_argument("--search", "-q", help="Text in the name, type, value, or recipe")
+
     command = add("wait", cmd_wait, "Poll jobs until each finishes, fails, or is interrupted")
     command.add_argument("ids", type=int, nargs="+", metavar="ID")
     command.add_argument("--interval", type=float, default=5.0, help="Seconds between polls (default: 5)")
@@ -765,16 +517,16 @@ def main(argv=None, out=None, client=None):
     args = parser.parse_args(argv)
     try:
         if client is None:
-            client = Client(
+            client = Transport(
                 args.url or os.environ.get("BIOQUEUE_URL") or DEFAULT_URL,
-                _token(),
+                read_token(),
                 timeout=args.timeout,
                 retries=args.retries,
             )
         code = args.func(client, args, out)
     except UsageError as exc:
         parser.error(str(exc))
-    except ApiError as exc:
+    except BioQueueError as exc:
         report = {"error": str(exc)}
         if exc.status:
             report["status"] = exc.status
@@ -783,7 +535,7 @@ def main(argv=None, out=None, client=None):
         if isinstance(exc.body, dict):
             report.update({k: v for k, v in exc.body.items() if k != "error"})
         _print_json(report, sys.stderr)
-        if exc.key and exc.status in (0, 502, 503, 504):
+        if exc.key and (exc.status in (0, 502, 503, 504) or (exc.status == 409 and "in progress" in str(exc))):
             _note("The request may still have run. Retry with --key %s to get its result." % exc.key)
         return EXIT_FAILED
     except KeyboardInterrupt:
