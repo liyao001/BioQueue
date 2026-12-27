@@ -4,7 +4,11 @@
 
 BioQueue is a job queue and a project record in one browser app. You write an analysis once as a *protocol*, launch it as *jobs* on your own machine or a cluster, and BioQueue keeps every run's parameters, inputs, logs, and results — plus how the runs feed into each other — organized by project and workspace.
 
-You install it in your own account, the way you would install JupyterLab. No root access, no cluster administrator, no separate database server required.
+You [install it in your own account](#get-started), the way you would install JupyterLab. No root access, no cluster administrator, no separate database server required.
+
+![BioQueue dashboard showing three RNA-seq jobs with their inputs, parameters, runners, and results](docs/screenshots/dashboard.png)
+
+*In this simulated leaf development study, the heatmap is ready, sample clustering is running on Slurm, and the report is waiting for clustering to finish.*
 
 ## Why BioQueue
 
@@ -14,6 +18,7 @@ BioQueue replaces that with one place where:
 
 - **Jobs run themselves.** Queue fifty jobs and walk away. BioQueue runs as many at once as your CPU, memory, and disk allow, or submits them to Slurm, LSF, PBS, or HTCondor.
 - **Every run is on the record.** Each job keeps its protocol version, parameters, inputs, notes, stdout/stderr, and results folder. Clone it, rerun it, or resume it from the step that failed.
+- **Protocols are easy to write.** Start with a shell command or Bash script you already use. Add steps in the order you'd run them in a terminal, then reuse the protocol with new inputs.
 - **The project is a graph, not a folder.** Jobs can take another job's outputs as inputs. BioQueue tracks those links, so you can see what a result was built from and what depends on it.
 - **You hear about it when it's done.** Get a message on Slack, Discord, Telegram, email, and others when a job finishes or fails.
 
@@ -43,11 +48,25 @@ Separate projects stay separate: each account has its own protocols, jobs, and f
 
 **Chain analyses.** Pick a previous job's output when you create a job, or reference it with a `{{History:…}}` token. BioQueue waits for the upstream job, and the DAG explorer shows the whole chain: what a job depends on and everything built from it.
 
+![Dependency graph tracing the leaf heatmap back to read quality checks and gene counts for days 7, 14, and 21](docs/screenshots/dependencies.png)
+
+*Which runs went into the heatmap? Start with job #47 and trace all three time points back to their quality checks.*
+
 **Catch problems before they cost hours.** Before the first step runs, the worker checks that the input files exist and that upstream jobs did not fail.
 
 **Recover without starting over.** Resume from the failed step or any step you choose, rerun in place or from a clean folder, and compare a job's parameters with another job or its protocol with the current version.
 
 **Browse results in the browser.** Open a job's results folder to preview, download, rename, or delete files, read its stdout and stderr, or archive the folder when the project is done.
+
+![BioQueue preview of heatmap.svg showing simulated expression for 24 genes across 18 leaf samples](docs/screenshots/heatmap-preview.png)
+
+*Open `heatmap.svg` from job #47 to compare expression across 18 simulated samples without downloading the file.*
+
+**Compare tracks in IGV.** Choose **More → IGV** to open the genome browser. Add tracks from different jobs, zoom in on a region, and save the session to revisit it later.
+
+![BioQueue's IGV genome browser showing three simulated coverage tracks aligned with gene annotations](docs/screenshots/igv.png)
+
+*Compare RNA-seq coverage on days 7, 14, and 21 against the same gene annotations in the simulated leaf study.*
 
 **Size jobs from history.** BioQueue learns how much CPU, memory, and disk each step used before and estimates what the next run needs, so it can pack concurrent jobs without overcommitting the machine.
 
