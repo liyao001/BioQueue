@@ -19,6 +19,7 @@ BioQueue replaces that with one place where:
 - **Jobs run themselves.** Queue fifty jobs and walk away. BioQueue runs as many at once as your CPU, memory, and disk allow, or submits them to Slurm, LSF, PBS, or HTCondor.
 - **Every run is on the record.** Each job keeps its protocol version, parameters, inputs, notes, stdout/stderr, and results folder. Clone it, rerun it, or resume it from the step that failed.
 - **Protocols are easy to write.** Start with a shell command or Bash script you already use. Add steps in the order you'd run them in a terminal, then reuse the protocol with new inputs.
+- **BioQueue is agent-friendly.** [Connect an agent](#use-bioqueue-with-an-agent) to submit jobs, track progress, inspect logs, and retrieve results through the CLI or HTTP API.
 - **The project is a graph, not a folder.** Jobs can take another job's outputs as inputs. BioQueue tracks those links, so you can see what a result was built from and what depends on it.
 - **You hear about it when it's done.** Get a message on Slack, Discord, Telegram, email, and others when a job finishes or fails.
 
@@ -115,7 +116,7 @@ To start another project, add an account under **Users** in the user menu and si
 
 `Ctrl-C` stops both processes. `bioqueue worker` and `bioqueue serve` start them separately. `python install.py` is the same as `bioqueue init`.
 
-## Use BioQueue with an AI agent
+## Use BioQueue with an agent
 
 The [BioQueue skill](.agents/skills/bioqueue/SKILL.md) explains how to submit jobs, monitor a workspace, and retrieve results through the HTTP API. The [API reference](.agents/skills/bioqueue/reference.md) lists endpoints and request fields.
 
