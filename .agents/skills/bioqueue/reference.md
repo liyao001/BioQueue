@@ -225,6 +225,22 @@ To take paths from the sheet instead of `input_file`, put `r1` and `r2` (or a `f
 
 Longer template rules are in `docs/protocol-templates.md`.
 
+### Post-finish hooks
+
+Either kind of protocol may carry a `hooks` object. Export includes it when the protocol has hooks, and import stores it.
+
+```json
+"hooks": {
+  "on_success": "rm -rf tmp/",
+  "on_failure": "tar czf debug.tgz logs/ && rm -rf tmp/",
+  "always": "rm -f *.lock",
+  "on_array_done": "cat */summary.tsv > summary.tsv",
+  "timeout": 600
+}
+```
+
+Every key is optional. Any other key is a 400. `timeout` is seconds per hook, 1 to 86400, default 600. The worker runs the hooks in bash on its own machine, in the job's result folder: `on_success` then `always` after Finished, `on_failure` then `always` after Failed, and `always` after a user Stop. `on_array_done` runs once on an array job after all its tasks stop and their hooks finish. Hooks run only for a run that started a step, and not for a job the worker fails while recovering from a crash. While hooks run, rerun and delete return 409. Rerunning or deleting a job whose hooks have not started yet skips them. A failing hook does not change the job's status. Hooks change the protocol `ver`. More in `docs/protocol-hooks.md`.
+
 ## Idempotency
 
 `Idempotency-Key` is at most 200 characters. The stored response is replayed with header `Idempotency-Replayed: true`. The same key is scoped to the signed-in account and includes the path and body. A key still in progress is 409. After two minutes an unfinished claim can be retried with the same body.

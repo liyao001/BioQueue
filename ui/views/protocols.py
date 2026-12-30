@@ -76,6 +76,7 @@ def _protocol_page_context(request, selected=None):
         "page_size_choices": (12, 24, 36, 48),
         "item_label": "protocol",
         "bundle_files": services.list_protocol_bundle(selected),
+        "hooks": services.hooks_form_values(selected) if selected else None,
     }
     ctx.update(services.template_context(selected))
     if ctx["template_active"]:
@@ -833,3 +834,28 @@ def shortcut_toggle(request, pk):
     if proto is None:
         return _forbidden(request)
     return _shortcut_refresh(request, proto, "Shortcut {}.".format("enabled" if sc.active else "disabled."))
+
+
+_HOOK_FIELDS = ("on_success", "on_failure", "always", "on_array_done", "timeout")
+
+
+@ui3_login_required
+@require_POST
+def protocol_hooks_update(request, pk):
+    proto = services.get_owned_protocol(request.user, pk)
+    if proto is None:
+        return _forbidden(request)
+    values = {field: request.POST.get(field, "") for field in _HOOK_FIELDS}
+    try:
+        services.update_protocol_hooks(proto, values)
+    except services.ProtocolHookError as exc:
+        if is_htmx(request):
+            return htmx_error(str(exc))
+        return HttpResponseBadRequest(str(exc))
+    proto.refresh_from_db()
+    message = "Hooks saved." if proto.hooks else "Hooks cleared."
+    ctx = _protocol_page_context(request, selected=proto)
+    if is_htmx(request):
+        return with_toast(render(request, "ui3/protocols/_detail.html", ctx), message)
+    messages.success(request, message)
+    return redirect(reverse("ui3:protocols") + "?select={}".format(proto.id))

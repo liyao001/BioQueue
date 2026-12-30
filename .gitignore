@@ -39,6 +39,7 @@ QueueDB/migrations/*
 !QueueDB/migrations/0055_slave_cluster_path_columns.py
 !QueueDB/migrations/0056_slave_cluster_managers.py
 !QueueDB/migrations/0057_api_idempotency.py
+!QueueDB/migrations/0059_protocol_hooks.py
 .pixi/
 **/.pixi/
 worker/.testdata/

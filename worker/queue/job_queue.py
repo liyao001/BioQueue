@@ -21,6 +21,7 @@ from QueueDB.models import (
     _JS_RUNNING,
     _JS_WAITING,
     _JS_WRONG,
+    HookState,
     Job,
     Reference,
     Slave,
@@ -37,6 +38,7 @@ from worker.queue.constants import (
     PREDICT_LINEAR,
     STEP_USER_INTERRUPTED,
 )
+from worker.queue.hooks import HookRunner, arm_hooks, disarm_hooks
 from worker.queue.input_check import bind_input_dependencies, missing_local_inputs
 from worker.queue.process_runner import ProcessRunner
 from worker.queue.protocol import Protocol
@@ -44,6 +46,10 @@ from worker.queue.task import Task
 from worker.step import _Step
 
 logger = logging.getLogger("BioQueue")
+
+# Set on a run's Job row object once the run starts a step. Only such runs
+# owe post-finish hooks. Each claim loads a new object, so the mark is per run.
+_STEP_STARTED = "_bq_step_started"
 
 _ML_COLLECTOR = os.path.join(PACKAGE_DIR, "ml_collector.py")
 
@@ -180,6 +186,7 @@ class JobQueue:
         self._schedule_override = None if schedule in (None, "") else str(schedule).strip()
         self._predict_override = None if predict in (None, "") else str(predict).strip()
         self._settings = self._with_predict_mode(settings)
+        self._hooks = HookRunner(lambda: self._settings)
         self._n_retries = 1
         self.n_retries = n_retries
         super().__init__()
@@ -234,6 +241,34 @@ class JobQueue:
             )
         self._publish_array_child(job.db_obj)
         self._sync_array_parent(job.db_obj)
+        self._schedule_hooks(job.db_obj)
+
+    def _schedule_hooks(self, job_obj):
+        """Run post-finish hooks for a run that ended here. Never raises.
+
+        A run that never started a step owes none. When the job's own hooks
+        run, the hook runner starts the array parent's afterwards.
+        """
+        if not isinstance(job_obj, Job):
+            return
+        # The mark sits on this run's own row object, so a rerun claimed while
+        # this run is still ending neither inherits nor clears it. Only a row
+        # that is still terminal is disarmed: a rerun's hooks are its own.
+        if not getattr(job_obj, _STEP_STARTED, False):
+            try:
+                disarm_hooks(job_obj.id, terminal_only=True)
+            except Exception:
+                logger.exception("Failed to check hooks of job %s", job_obj.id)
+                return
+        if not self._hooks.schedule(job_obj.id) and job_obj.parent_job_id:
+            self._hooks.schedule(job_obj.parent_job_id)
+
+    def run_pending_hooks(self):
+        """Pick up hooks no thread ran: parents settled here, jobs stopped elsewhere."""
+        return self._hooks.sweep(
+            queryset_filter=self._apply_slave_filter,
+            exclude_ids=set(self.queued_jobs_snapshot()),
+        )
 
     def enqueue(self, job):
         """
@@ -347,6 +382,10 @@ class JobQueue:
                         j.id,
                     )
                     j.status = _JS_WAITING
+                    # Crash recovery owes no hooks; the next claim arms it again.
+                    Job.objects.filter(pk=j.id, hooks_state=HookState.PENDING).update(
+                        hooks_state=HookState.NONE
+                    )
                     j.save()
                     self._sync_array_parent(j)
                     continue
@@ -357,6 +396,10 @@ class JobQueue:
                     j.get_status_display(),
                 )
                 j.status = _JS_WRONG
+                # A crash is not a run that ended: skip its post-finish hooks.
+                Job.objects.filter(pk=j.id, hooks_state=HookState.PENDING).update(
+                    hooks_state=HookState.NONE
+                )
                 j.save()
                 notify_job(j, "failed", mail_settings=(self._settings or {}).get("mail"))
                 self._sync_array_parent(j)
@@ -851,7 +894,11 @@ class JobQueue:
         return qs.filter(slave_filter)
 
     def _waiting_job_queryset(self):
-        qs = Job.objects.filter(status=_JS_WAITING, locked=0, is_executable=1)
+        # A job whose last run's hooks, or whose array's hook, are still running
+        # waits for them: the hooks work in its result folder.
+        qs = Job.objects.filter(status=_JS_WAITING, locked=0, is_executable=1).exclude(
+            hooks_state=HookState.RUNNING
+        ).exclude(parent_job__hooks_state=HookState.RUNNING)
         return self._apply_slave_filter(qs)
 
     def _claim_waiting_job(self, job):
@@ -860,7 +907,7 @@ class JobQueue:
             status=_JS_WAITING,
             locked=0,
             is_executable=1,
-        )
+        ).exclude(hooks_state=HookState.RUNNING).exclude(parent_job__hooks_state=HookState.RUNNING)
         return self._apply_slave_filter(qs).update(status=_JS_RUNNING) == 1
 
     def fetch_jobs(self, n_jobs=None):
@@ -886,6 +933,7 @@ class JobQueue:
                     continue
                 if not self._claim_waiting_job(job):
                     continue
+                arm_hooks(job)
                 try:
                     t_job = self._parse_api_job(job_db_obj=job)
                     # Keep the in-memory Task.status at WAITING for scheduling, but
@@ -900,6 +948,7 @@ class JobQueue:
                     if isinstance(exc, ProtocolTemplateError):
                         logger.error("Job %s template expansion failed: %s", job.id, exc)
                         try:
+                            disarm_hooks(job.id)
                             Job.objects.filter(id=job.id).update(status=_JS_WRONG)
                             notify_job(job, "failed", mail_settings=(self._settings or {}).get("mail"))
                         except Exception:
@@ -909,6 +958,8 @@ class JobQueue:
                     logger.exception("Failed to enqueue claimed job %s; returning it to WAITING", job.id)
                     try:
                         Job.objects.filter(id=job.id, status=_JS_RUNNING).update(status=_JS_WAITING)
+                        # Back to waiting: this run never started, so it owes nothing.
+                        disarm_hooks(job.id)
                     except Exception:
                         logger.exception("Failed to unclaim job %s", job.id)
                     self._sync_array_parent(job)
@@ -1344,8 +1395,11 @@ class JobQueue:
                             if self._active_step_count > 0:
                                 self._active_step_count -= 1
                             step_started = False
+                        # Stopped between steps: hooks run, unless no step started.
+                        self._schedule_hooks(job_obj.db_obj)
                         finished = True
                         return
+                    setattr(job_obj.db_obj, _STEP_STARTED, True)
                     job_obj.db_obj.status = _JS_RUNNING
                     job_obj.db_obj.resume = job_obj.resume
                     self._sync_array_parent(job_obj.db_obj)

@@ -1153,19 +1153,22 @@
         var after = event.clientY > rect.top + rect.height / 2;
         tbody.insertBefore(row, after ? over.nextSibling : over);
       },
-      shortcutStorageKey: function (panel) {
-        return "ui3-shortcuts-open-" + ((panel && panel.getAttribute("data-protocol-id")) || "");
+      // Collapsible protocol panels (details[data-remember-open]) remember,
+      // per protocol and tab, whether they were left open across re-renders.
+      panelStorageKey: function (panel) {
+        return "ui3-" + panel.getAttribute("data-remember-open") + "-open-" +
+          (panel.getAttribute("data-protocol-id") || "");
       },
-      rememberShortcutPanel: function (panel) {
-        if (!panel || panel.id !== "protocol-shortcuts") return;
-        try { sessionStorage.setItem(window.ui3.shortcutStorageKey(panel), panel.open ? "1" : "0"); } catch (err) {}
+      rememberPanel: function (panel) {
+        if (!panel || !panel.hasAttribute || !panel.hasAttribute("data-remember-open")) return;
+        try { sessionStorage.setItem(window.ui3.panelStorageKey(panel), panel.open ? "1" : "0"); } catch (err) {}
       },
-      restoreShortcutPanel: function () {
-        var panel = document.getElementById("protocol-shortcuts");
-        if (!panel) return;
-        try {
-          if (sessionStorage.getItem(window.ui3.shortcutStorageKey(panel)) === "1") panel.open = true;
-        } catch (err) {}
+      restorePanels: function () {
+        document.querySelectorAll("details[data-remember-open]").forEach(function (panel) {
+          try {
+            if (sessionStorage.getItem(window.ui3.panelStorageKey(panel)) === "1") panel.open = true;
+          } catch (err) {}
+        });
       },
       stepDragEnd: function (event) {
         var handle = event.currentTarget;
@@ -1459,9 +1462,9 @@
     document.body.addEventListener("htmx:afterSwap", ui3ArmToast);
     document.body.addEventListener("htmx:oobAfterSwap", ui3ArmToast);
     document.body.addEventListener("toggle", function (event) {
-      window.ui3.rememberShortcutPanel(event.target);
+      window.ui3.rememberPanel(event.target);
     }, true);
-    window.ui3.restoreShortcutPanel();
+    window.ui3.restorePanels();
     document.body.addEventListener("htmx:configRequest", function (evt) {
       var elt = evt.detail && evt.detail.elt;
       if (!elt || !elt.closest || !elt.closest("#template-editor")) return;
@@ -1556,7 +1559,7 @@
     document.body.addEventListener("htmx:afterSwap", function (e) {
       var swapped = (e.detail && e.detail.target) || e.target;
       window.ui3.restoreFilePicks(swapped);
-      window.ui3.restoreShortcutPanel();
+      window.ui3.restorePanels();
       window.ui3.updateBulkBar();
       var filesRoot = e.target && e.target.closest ? e.target.closest("[data-job-files-root]") : null;
       if (!filesRoot && e.target && e.target.getAttribute && e.target.getAttribute("data-job-files-root") != null) {

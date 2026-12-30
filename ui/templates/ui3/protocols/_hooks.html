@@ -1,0 +1,69 @@
+<details id="protocol-hooks" class="tpl-entry" data-protocol-id="{{ selected.id }}" data-remember-open="hooks">
+  <summary>
+    <span class="tpl-entry-title" style="flex-shrink: 0">Post-finish hooks</span>
+    <span class="tpl-entry-meta">{% if hooks.active %}active{% else %}optional shell scripts run after each job{% endif %}</span>
+  </summary>
+  <div class="tpl-entry-body">
+    <p class="text-sm opacity-70">
+      The worker runs these on its own machine, in the job's result folder, after the job ends.
+      Use them for clean-up such as removing scratch files.
+      A failing hook is recorded in the job history and log but does not change the job's status.
+      Hooks can use
+      <span class="font-mono">{% verbatim %}{{Job}}{% endverbatim %}</span>,
+      <span class="font-mono">{% verbatim %}{{JobName}}{% endverbatim %}</span>,
+      <span class="font-mono">{% verbatim %}{{JobStatus}}{% endverbatim %}</span>,
+      <span class="font-mono">{% verbatim %}{{Workspace}}{% endverbatim %}</span>,
+      <span class="font-mono">{% verbatim %}{{UserBin}}{% endverbatim %}</span>,
+      job parameters, and references, and see the environment variables
+      <span class="font-mono">BQ_JOB_ID</span>, <span class="font-mono">BQ_JOB_STATUS</span>,
+      <span class="font-mono">BQ_RESULT_DIR</span> and <span class="font-mono">BQ_HOOK_EVENT</span>.
+      Changing hooks changes the protocol version.
+    </p>
+    {% if can_edit_selected %}
+    <form class="space-y-3" method="post" action="{% url 'ui3:protocol_hooks_update' selected.id %}"
+          hx-post="{% url 'ui3:protocol_hooks_update' selected.id %}" hx-target="#protocol-detail">
+      {% csrf_token %}
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+        <label class="block space-y-1">
+          <span class="text-sm font-medium">On success</span>
+          <span class="block text-xs opacity-60">The job finished.</span>
+          <textarea class="ui-input w-full font-mono text-xs" name="on_success" rows="4"
+                    placeholder="rm -rf tmp/">{{ hooks.on_success }}</textarea>
+        </label>
+        <label class="block space-y-1">
+          <span class="text-sm font-medium">On failure</span>
+          <span class="block text-xs opacity-60">A step failed.</span>
+          <textarea class="ui-input w-full font-mono text-xs" name="on_failure" rows="4">{{ hooks.on_failure }}</textarea>
+        </label>
+        <label class="block space-y-1">
+          <span class="text-sm font-medium">Always</span>
+          <span class="block text-xs opacity-60">After the hook above, and when a user stops the job.</span>
+          <textarea class="ui-input w-full font-mono text-xs" name="always" rows="4">{{ hooks.always }}</textarea>
+        </label>
+        <label class="block space-y-1">
+          <span class="text-sm font-medium">When an array is done</span>
+          <span class="block text-xs opacity-60">Once on the array job, after all of its tasks stop. <span class="font-mono">BQ_ARRAY_TOTAL</span>, <span class="font-mono">BQ_ARRAY_FINISHED</span>, <span class="font-mono">BQ_ARRAY_FAILED</span> and <span class="font-mono">BQ_ARRAY_INTERRUPTED</span> hold the counts.</span>
+          <textarea class="ui-input w-full font-mono text-xs" name="on_array_done" rows="4">{{ hooks.on_array_done }}</textarea>
+        </label>
+      </div>
+      <div class="flex items-center gap-3 flex-wrap">
+        <label class="flex items-center gap-2">
+          <span class="text-sm font-medium">Timeout per hook (seconds)</span>
+          <input class="ui-input w-32" type="number" name="timeout" min="1" max="86400" value="{{ hooks.timeout }}">
+        </label>
+        <button class="ui-btn ui-btn-primary" type="submit"><i class="fa-regular fa-floppy-disk"></i> Save hooks</button>
+      </div>
+    </form>
+    {% elif hooks.active %}
+    <dl class="text-sm space-y-2">
+      {% if hooks.on_success %}<dt class="font-medium">On success</dt><dd><pre class="font-mono text-xs whitespace-pre-wrap">{{ hooks.on_success }}</pre></dd>{% endif %}
+      {% if hooks.on_failure %}<dt class="font-medium">On failure</dt><dd><pre class="font-mono text-xs whitespace-pre-wrap">{{ hooks.on_failure }}</pre></dd>{% endif %}
+      {% if hooks.always %}<dt class="font-medium">Always</dt><dd><pre class="font-mono text-xs whitespace-pre-wrap">{{ hooks.always }}</pre></dd>{% endif %}
+      {% if hooks.on_array_done %}<dt class="font-medium">When an array is done</dt><dd><pre class="font-mono text-xs whitespace-pre-wrap">{{ hooks.on_array_done }}</pre></dd>{% endif %}
+      <dt class="font-medium">Timeout</dt><dd>{{ hooks.timeout }} s</dd>
+    </dl>
+    {% else %}
+    <p class="text-sm opacity-60">No hooks.</p>
+    {% endif %}
+  </div>
+</details>
