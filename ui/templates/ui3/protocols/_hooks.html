@@ -15,8 +15,8 @@
       <span class="font-mono">{% verbatim %}{{Workspace}}{% endverbatim %}</span>,
       <span class="font-mono">{% verbatim %}{{UserBin}}{% endverbatim %}</span>,
       job parameters, and references, and see the environment variables
-      <span class="font-mono">BQ_JOB_ID</span>, <span class="font-mono">BQ_JOB_STATUS</span>,
-      <span class="font-mono">BQ_RESULT_DIR</span> and <span class="font-mono">BQ_HOOK_EVENT</span>.
+      <span class="font-mono">BIOQ_JOB_ID</span>, <span class="font-mono">BIOQ_JOB_STATUS</span>,
+      <span class="font-mono">BIOQ_RESULT_DIR</span> and <span class="font-mono">BIOQ_HOOK_EVENT</span>.
       Changing hooks changes the protocol version.
     </p>
     {% if can_edit_selected %}
@@ -42,7 +42,7 @@
         </label>
         <label class="block space-y-1">
           <span class="text-sm font-medium">When an array is done</span>
-          <span class="block text-xs opacity-60">Once on the array job, after all of its tasks stop. <span class="font-mono">BQ_ARRAY_TOTAL</span>, <span class="font-mono">BQ_ARRAY_FINISHED</span>, <span class="font-mono">BQ_ARRAY_FAILED</span> and <span class="font-mono">BQ_ARRAY_INTERRUPTED</span> hold the counts.</span>
+          <span class="block text-xs opacity-60">Once on the array job, after all of its tasks stop. <span class="font-mono">BIOQ_ARRAY_TOTAL</span>, <span class="font-mono">BIOQ_ARRAY_FINISHED</span>, <span class="font-mono">BIOQ_ARRAY_FAILED</span> and <span class="font-mono">BIOQ_ARRAY_INTERRUPTED</span> hold the counts.</span>
           <textarea class="ui-input w-full font-mono text-xs" name="on_array_done" rows="4">{{ hooks.on_array_done }}</textarea>
         </label>
       </div>

@@ -87,9 +87,9 @@ class HookTests(TestCase):
         job = seed_echo_job(self.tmp, job_name="echo-job")
         self._set_hooks(
             job,
-            on_success='echo "$BQ_HOOK_EVENT $BQ_JOB_STATUS {{JobStatus}} {{Job}}" > success.txt',
+            on_success='echo "$BIOQ_HOOK_EVENT $BIOQ_JOB_STATUS {{JobStatus}} {{Job}}" > success.txt',
             on_failure="touch failure.txt",
-            always='echo "$BQ_HOOK_EVENT" > always.txt; test "$PWD" = "$BQ_RESULT_DIR" && touch cwd-ok',
+            always='echo "$BIOQ_HOOK_EVENT" > always.txt; test "$PWD" = "$BIOQ_RESULT_DIR" && touch cwd-ok',
         )
         queue = self._queue()
         with patch("worker.queue.job_queue.notify_job"):
@@ -124,7 +124,7 @@ class HookTests(TestCase):
 
     def test_interrupted_run_runs_only_always(self):
         job = self._ended_job(
-            JobStatus.INTERRUPTED, on_success="touch s", on_failure="touch f", always="echo $BQ_JOB_STATUS > a"
+            JobStatus.INTERRUPTED, on_success="touch s", on_failure="touch f", always="echo $BIOQ_JOB_STATUS > a"
         )
         ran = hook_mod.run_job_hooks(job.id, self.settings)
         self.assertEqual([event for event, _ in ran], ["always"])
@@ -231,7 +231,7 @@ class HookTests(TestCase):
     def test_array_done_runs_once_on_the_parent_with_counts(self):
         child = seed_echo_job(self.tmp, job_name="task-0")
         protocol = child.protocol
-        self._set_hooks(child, on_array_done="env | grep ^BQ_ARRAY_ | sort > counts.txt", on_success="touch child-hook")
+        self._set_hooks(child, on_array_done="env | grep ^BIOQ_ARRAY_ | sort > counts.txt", on_success="touch child-hook")
         parent = Job.objects.create(
             user=child.user, protocol=protocol, job_name="array", run_dir=self.tmp,
             input_file=";", parameter=";", is_executable=0, status=JobStatus.WAITING, protocol_ver="test",
@@ -257,7 +257,7 @@ class HookTests(TestCase):
         self.assertEqual([event for event, _ in ran], ["on_array_done"])
         self.assertEqual(
             self._read(parent, "counts.txt").splitlines(),
-            ["BQ_ARRAY_FAILED=1", "BQ_ARRAY_FINISHED=1", "BQ_ARRAY_INTERRUPTED=0", "BQ_ARRAY_TOTAL=2"],
+            ["BIOQ_ARRAY_FAILED=1", "BIOQ_ARRAY_FINISHED=1", "BIOQ_ARRAY_INTERRUPTED=0", "BIOQ_ARRAY_TOTAL=2"],
         )
         # Job hooks never run on the parent itself.
         self.assertFalse(self._exists(parent, "child-hook"))
@@ -356,7 +356,7 @@ class HookTests(TestCase):
         protocol = first.protocol
         self._set_hooks(
             first,
-            on_success="sleep 0.2; echo $BQ_ARRAY_INDEX > done.txt",
+            on_success="sleep 0.2; echo $BIOQ_ARRAY_INDEX > done.txt",
             on_array_done="cat */done.txt | sort > all.txt",
         )
         parent = Job.objects.create(

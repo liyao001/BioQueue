@@ -66,13 +66,13 @@ Environment variables:
 
 | Variable | Value |
 | --- | --- |
-| `BQ_HOOK_EVENT` | `on_success`, `on_failure`, `always`, or `on_array_done` |
-| `BQ_JOB_ID`, `BQ_JOB_NAME` | The job |
-| `BQ_JOB_STATUS` | `finished`, `failed`, or `interrupted` |
-| `BQ_RESULT_DIR` | The result folder (also the working directory) |
-| `BQ_PROTOCOL_ID`, `BQ_PROTOCOL_NAME` | The protocol |
-| `BQ_ARRAY_PARENT_ID`, `BQ_ARRAY_INDEX` | Set for an array task |
-| `BQ_ARRAY_TOTAL`, `BQ_ARRAY_FINISHED`, `BQ_ARRAY_FAILED`, `BQ_ARRAY_INTERRUPTED` | Task counts, for `on_array_done` |
+| `BIOQ_HOOK_EVENT` | `on_success`, `on_failure`, `always`, or `on_array_done` |
+| `BIOQ_JOB_ID`, `BIOQ_JOB_NAME` | The job |
+| `BIOQ_JOB_STATUS` | `finished`, `failed`, or `interrupted` |
+| `BIOQ_RESULT_DIR` | The result folder (also the working directory) |
+| `BIOQ_PROTOCOL_ID`, `BIOQ_PROTOCOL_NAME` | The protocol |
+| `BIOQ_ARRAY_PARENT_ID`, `BIOQ_ARRAY_INDEX` | Set for an array task |
+| `BIOQ_ARRAY_TOTAL`, `BIOQ_ARRAY_FINISHED`, `BIOQ_ARRAY_FAILED`, `BIOQ_ARRAY_INTERRUPTED` | Task counts, for `on_array_done` |
 
 ## Example
 

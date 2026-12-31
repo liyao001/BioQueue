@@ -166,21 +166,21 @@ def hook_environment(job, folder, event, status_name, array_counts=None):
     env = dict(os.environ)
     env.update(
         {
-            "BQ_HOOK_EVENT": event,
-            "BQ_JOB_ID": str(job.id),
-            "BQ_JOB_NAME": str(job.job_name or ""),
-            "BQ_JOB_STATUS": status_name,
-            "BQ_RESULT_DIR": folder,
-            "BQ_PROTOCOL_ID": str(job.protocol_id or ""),
-            "BQ_PROTOCOL_NAME": str(job.protocol.name if job.protocol_id else ""),
+            "BIOQ_HOOK_EVENT": event,
+            "BIOQ_JOB_ID": str(job.id),
+            "BIOQ_JOB_NAME": str(job.job_name or ""),
+            "BIOQ_JOB_STATUS": status_name,
+            "BIOQ_RESULT_DIR": folder,
+            "BIOQ_PROTOCOL_ID": str(job.protocol_id or ""),
+            "BIOQ_PROTOCOL_NAME": str(job.protocol.name if job.protocol_id else ""),
         }
     )
     if job.parent_job_id:
-        env["BQ_ARRAY_PARENT_ID"] = str(job.parent_job_id)
-        env["BQ_ARRAY_INDEX"] = str(job.array_setting or "")
+        env["BIOQ_ARRAY_PARENT_ID"] = str(job.parent_job_id)
+        env["BIOQ_ARRAY_INDEX"] = str(job.array_setting or "")
     if array_counts is not None:
         for key, value in array_counts.items():
-            env["BQ_ARRAY_" + key.upper()] = str(value)
+            env["BIOQ_ARRAY_" + key.upper()] = str(value)
     return env
 
 
