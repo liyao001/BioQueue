@@ -22,6 +22,7 @@ from QueueDB.models import (
     Audition,
     CrossAccess,
     FileArchive,
+    HookState,
     Job,
     JobStatus,
     LiveJobError,
@@ -34,6 +35,12 @@ from QueueDB.models import (
     VirtualEnvironment,
     Workspace,
     _recompute_protocol_ver,
+)
+from QueueDB.protocol_hooks import (  # noqa: F401  protocol views call these through services
+    ProtocolHookError,
+    hooks_form_values,
+    load_hooks,
+    normalize_hooks,
 )
 from QueueDB.protocol_template import (
     MAX_SAMPLES,
@@ -985,7 +992,9 @@ def requeue_job(job, mode, from_step=None):
             raise JobActionError("Job not found.", code="gone")
         if current.locked:
             raise JobActionError("This job is locked, please unlock first.", code="locked")
-        _raise_if_live(current.status, _descendant_jobs(current.id), "rerun")
+        descendants = _descendant_jobs(current.id)
+        _raise_if_live(current.status, descendants, "rerun")
+        _settle_hooks(current, descendants, "rerunning")
         # An array parent's status summarizes its tasks, and the model skips
         # tasks a worker holds, so only the live check above applies to it.
         is_array = getattr(current, "is_executable", 1) == 0
@@ -1254,6 +1263,7 @@ def share_protocol(src, recipient):
         description=src.description,
         user=recipient,
         template=getattr(src, "template", "") or "",
+        hooks=getattr(src, "hooks", "") or "",
     )
     for step in protocol_steps(src):
         env = None
@@ -1271,6 +1281,7 @@ def clone_protocol(src, name, user, copy_description=True, copy_shortcuts=False)
         description=(src.description if copy_description else None),
         user=user,
         template=getattr(src, "template", "") or "",
+        hooks=getattr(src, "hooks", "") or "",
     )
     for step in protocol_steps(src):
         create_step(
@@ -1664,6 +1675,9 @@ def protocol_json_payload(protocol, user=None):
                     refs[ref_name] = known[ref_name]
         data["reference"] = refs
         data["environment"] = protocol_environment_section(protocol)
+        hooks = load_hooks(getattr(protocol, "hooks", "") or "")
+        if hooks:
+            data["hooks"] = hooks
         return data
     steps_out = []
     for step in protocol_steps(protocol):
@@ -1684,7 +1698,7 @@ def protocol_json_payload(protocol, user=None):
             for ref_name in _reference_names_in_text(step.get("parameter") or ""):
                 if ref_name in known and ref_name not in refs:
                     refs[ref_name] = known[ref_name]
-    return {
+    payload = {
         "name": protocol.name,
         "description": protocol.description,
         "ver": protocol.ver,
@@ -1692,6 +1706,10 @@ def protocol_json_payload(protocol, user=None):
         "reference": refs,
         "environment": protocol_environment_section(protocol),
     }
+    hooks = load_hooks(getattr(protocol, "hooks", "") or "")
+    if hooks:
+        payload["hooks"] = hooks
+    return payload
 
 
 def protocol_json_text(protocol, user=None):
@@ -1739,6 +1757,10 @@ def import_protocol_from_json(user, payload):
     description = payload.get("description")
     if description is not None:
         description = str(description).strip() or None
+    try:
+        hooks = normalize_hooks(payload.get("hooks"))
+    except ProtocolHookError as exc:
+        raise ProtocolImportError(str(exc)) from exc
     if is_template_payload(payload):
         try:
             template = normalize_template(payload)
@@ -1751,7 +1773,7 @@ def import_protocol_from_json(user, payload):
             except ProtocolTemplateError as exc:
                 raise ProtocolImportError(str(exc)) from exc
             proto = ProtocolList.objects.create(
-                name=name, description=description, user=owner, template=template
+                name=name, description=description, user=owner, template=template, hooks=hooks
             )
             _recompute_protocol_ver(proto)
         known = set(visible_references(user).values_list("name", flat=True))
@@ -1759,7 +1781,7 @@ def import_protocol_from_json(user, payload):
         return proto, missing, env_notes
     with transaction.atomic():
         env_notes = _import_environments(owner, payload.get("environment"))
-        proto = ProtocolList.objects.create(name=name, description=description, user=owner)
+        proto = ProtocolList.objects.create(name=name, description=description, user=owner, hooks=hooks)
         for index, raw in enumerate(steps, start=1):
             if not isinstance(raw, dict):
                 continue
@@ -1782,9 +1804,24 @@ def import_protocol_from_json(user, payload):
                 user=owner,
                 version_check=raw.get("version_check") or "",
             )
+        _recompute_protocol_ver(proto)
     known = set(visible_references(user).values_list("name", flat=True))
     missing = [name for name, _desc in _reference_entries(payload.get("reference")) if name not in known]
     return proto, missing, env_notes
+
+
+def update_protocol_hooks(protocol, values):
+    """Validate and store a protocol's post-finish hooks. Returns the protocol.
+
+    ``values`` maps hook names (and ``timeout``) to text. Raises
+    ProtocolHookError. Changing hooks changes the protocol version.
+    """
+    hooks = normalize_hooks(dict(values))
+    if hooks != (protocol.hooks or ""):
+        protocol.hooks = hooks
+        protocol.save(update_fields=["hooks"])
+        _recompute_protocol_ver(protocol)
+    return protocol
 
 
 def _copy_protocol_bundle(src_id, dest_id):
@@ -1936,6 +1973,7 @@ def convert_protocol_to_template(user, src, name, per_sample=True):
         description=src.description,
         user=owner,
         template=template,
+        hooks=getattr(src, "hooks", "") or "",
     )
     _copy_protocol_bundle(src.id, dest.id)
     _recompute_protocol_ver(dest)
@@ -2300,6 +2338,41 @@ def _raise_if_live(status, descendants, action):
         raise JobActionError(message, code="live")
 
 
+def _hook_folder_ids(job, descendants):
+    """Jobs whose hooks may use ``job``'s folder: itself, its tasks, its array job."""
+    ids = [job.id] + [kid_id for kid_id, _status in descendants]
+    if job.parent_job_id:
+        ids.append(job.parent_job_id)
+    return ids
+
+
+def _raise_if_hooks_running(job_ids, action):
+    """Refuse while the worker runs post-finish hooks in one of these jobs' folders."""
+    if Job.objects.filter(pk__in=job_ids, hooks_state=HookState.RUNNING).exists():
+        raise JobActionError(
+            "Post-finish hooks are still running for this job. Wait for them to finish before {}.".format(action),
+            code="live",
+        )
+
+
+def _settle_hooks(job, descendants, action):
+    """Drop hooks ``job`` and its tasks still owe, then refuse if any hook runs.
+
+    The drop is a conditional update on the same rows and condition as the
+    worker's claim (owed to running), so a claim either lands first and the
+    check sees it, or finds nothing left to claim. Callers act on the folder
+    afterwards, so a hook can no longer start under them. Hooks a rerun or a
+    delete supersedes are not run. In a transaction, a refusal rolls back the
+    drop.
+    """
+    own_ids = [job.id] + [kid_id for kid_id, _status in descendants]
+    with transaction.atomic():
+        Job.objects.filter(pk__in=own_ids, hooks_state=HookState.PENDING).update(
+            hooks_state=HookState.NONE
+        )
+        _raise_if_hooks_running(_hook_folder_ids(job, descendants), action)
+
+
 def _raise_if_archives(job_ids):
     try:
         n_archive = FileArchive.objects.filter(job_id__in=job_ids).count()
@@ -2314,10 +2387,12 @@ def _raise_if_archives(job_ids):
 
 def ensure_job_not_live(job, action="delete"):
     """Raise when the worker may still be executing this job or an array child."""
-    current = Job.objects.filter(pk=job.pk).only("id", "status").first()
+    current = Job.objects.filter(pk=job.pk).only("id", "status", "parent_job_id").first()
     if current is None:
         return
-    _raise_if_live(current.status, _descendant_jobs(current.id), action)
+    descendants = _descendant_jobs(current.id)
+    _raise_if_live(current.status, descendants, action)
+    _settle_hooks(current, descendants, "changing its files")
 
 
 def delete_job(job):
@@ -2340,11 +2415,13 @@ def delete_job(job):
         _raise_if_live(current.status, descendants, "delete")
         tree_ids = [current.id] + [kid_id for kid_id, _status in descendants]
         _raise_if_archives(tree_ids)
+        _settle_hooks(current, descendants, "deleting")
         # Lock the rows we checked. A claim that flips one to Running makes
         # this update match fewer rows, and the delete is rolled back.
         pinned = (
             Job.objects.filter(pk__in=tree_ids)
             .exclude(status__in=LIVE_JOB_STATUSES)
+            .exclude(hooks_state=HookState.RUNNING)
             .update(update_time=timezone.now())
         )
         if pinned != len(tree_ids):
@@ -2555,6 +2632,9 @@ def _migrate_gate_reason(job):
         return "Job is running."
     if job.status == JobStatus.RESOURCELOCK:
         return "Job is waiting for resources."
+    hook_ids = _hook_folder_ids(job, _descendant_jobs(job.id))
+    if Job.objects.filter(pk__in=hook_ids, hooks_state=HookState.RUNNING).exists():
+        return "Post-finish hooks are still running."
     return None
 
 
@@ -2721,6 +2801,14 @@ def migrate_jobs(from_user, to_user, job_ids=None, *, move_files=True, dry_run=F
                 if fresh.user_id != from_user.id:
                     row["action"] = "skip"
                     row["detail"] = "Owner changed before migrate finished."
+                    rows.append(row)
+                    skipped_ids.add(job.id)
+                    continue
+                try:
+                    _settle_hooks(fresh, _descendant_jobs(fresh.id), "moving it")
+                except JobActionError:
+                    row["action"] = "skip"
+                    row["detail"] = "Post-finish hooks are still running."
                     rows.append(row)
                     skipped_ids.add(job.id)
                     continue

@@ -52,6 +52,14 @@ class JobStatus(models.IntegerChoices):
     INTERRUPTED = 2, _("Interrupted")
 
 
+class HookState(models.IntegerChoices):
+    """Post-finish hooks of a job's latest run (QueueDB.protocol_hooks)."""
+
+    NONE = 0, _("No hooks owed")
+    PENDING = 1, _("Hooks owed")
+    RUNNING = 2, _("Hooks running")
+
+
 _JS_WRONG = JobStatus.WRONG.value
 _JS_RESOURCELOCK = JobStatus.RESOURCELOCK.value
 _JS_FINISHED = JobStatus.FINISHED.value
@@ -336,6 +344,8 @@ class ProtocolList(_OwnerModel):
     ver = models.CharField(max_length=33, null=True)
     # Compact protocol (samples, blocks, pipeline). Empty means a plain step list.
     template = models.TextField(blank=True, default="")
+    # Post-finish hooks as canonical JSON (QueueDB.protocol_hooks). Empty: none.
+    hooks = models.TextField(blank=True, default="")
 
     def __str__(self):
         return f"{self.name} - {self.user}"
@@ -386,6 +396,11 @@ class Job(_OwnerModel):
         "Slave", null=True, on_delete=models.DO_NOTHING, blank=True
     )
     array_setting = models.CharField(max_length=100, blank=True, null=True)
+    # Post-finish hooks of the latest run. Only the worker writes this, with
+    # conditional updates; Job.save() never does (QueueDB.protocol_hooks).
+    hooks_state = models.SmallIntegerField(
+        default=HookState.NONE, choices=HookState.choices, editable=False
+    )
     visibility = models.SmallIntegerField(
         default=1, choices=((0, "Hide"), (1, "Visible"), (2, "Visible in workspace"))
     )
@@ -669,12 +684,30 @@ class Job(_OwnerModel):
                     ]
                 )
             )
+        elif (
+            not args
+            and not self._state.adding
+            and self.pk is not None
+            and not kwargs.get("force_insert")
+            and Job.objects.filter(pk=self.pk).exists()
+        ):
+            # A stale instance must not undo a worker's claim on the hooks.
+            kwargs["update_fields"] = _job_save_fields()
         return super().save(*args, **kwargs)
 
     class Meta:
         ordering = [
             "id",
         ]
+
+
+def _job_save_fields():
+    """Fields a whole-row Job.save() writes: all but the hooks state."""
+    return [
+        field.name
+        for field in Job._meta.concrete_fields
+        if not field.primary_key and field.name != "hooks_state"
+    ]
 
 
 # class PostJobHook(_OwnerModel):
@@ -1064,6 +1097,10 @@ def _recompute_protocol_ver(proto):
             digest = ""
         if digest:
             payload += "\nbundle:" + digest
+        # Hooks run after every job. A protocol without hooks keeps its hash.
+        hooks = (getattr(proto, "hooks", None) or "").strip()
+        if hooks:
+            payload += "\nhooks:" + hooks
         sig = hashlib.md5(payload.encode("utf-8")).hexdigest()
         if proto.ver != sig:
             proto.ver = sig
