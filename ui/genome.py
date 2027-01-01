@@ -34,6 +34,77 @@ GENOMES = (
     ("galGal6", "Chicken — galGal6"),
 )
 
+_UCSC = "https://hgdownload.soe.ucsc.edu"
+
+
+def _ucsc_table(track_id, label, genome, table):
+    """A UCSC gene table. igv.js downloads it whole and labels genes by name2."""
+    return {
+        "id": track_id,
+        "label": label,
+        "url": "{}/goldenPath/{}/database/{}.txt.gz".format(_UCSC, genome, table),
+        "format": "refgene",
+    }
+
+
+def _gencode_bigbed(label, genome, release):
+    """Every GENCODE transcript as bigGenePred. igv.js reads it by region."""
+    return {
+        "id": "gencode-comprehensive",
+        "label": label,
+        "url": "{}/gbdb/{}/gencode/gencode{}.bb".format(_UCSC, genome, release),
+        "format": "biggenepred",
+        "labelField": "geneName",
+    }
+
+
+# Gene annotations offered besides the RefSeq track that igv.js loads by default.
+# Saved sessions store the id, so keep ids stable when a release is updated.
+# Outside human and mouse, UCSC's Ensembl tables hold gene ids, not symbols.
+ANNOTATIONS = {
+    "hg38": (
+        _ucsc_table("gencode-basic", "GENCODE V50 basic", "hg38", "wgEncodeGencodeBasicV50"),
+        _gencode_bigbed("GENCODE V50 comprehensive", "hg38", "V50"),
+        _ucsc_table("refseq-curated", "RefSeq Curated", "hg38", "ncbiRefSeqCurated"),
+        _ucsc_table("refseq-select", "RefSeq Select and MANE", "hg38", "ncbiRefSeqSelect"),
+    ),
+    "hg19": (
+        _ucsc_table(
+            "gencode-basic", "GENCODE V50lift37 basic", "hg19", "wgEncodeGencodeBasicV50lift37"
+        ),
+        _gencode_bigbed("GENCODE V50lift37 comprehensive", "hg19", "V50lift37"),
+        _ucsc_table("gencode-v19-basic", "GENCODE V19 basic", "hg19", "wgEncodeGencodeBasicV19"),
+        _ucsc_table("refseq-select", "RefSeq Select", "hg19", "ncbiRefSeqSelect"),
+    ),
+    "mm39": (
+        _ucsc_table("gencode-basic", "GENCODE VM39 basic", "mm39", "wgEncodeGencodeBasicVM39"),
+        _gencode_bigbed("GENCODE VM39 comprehensive", "mm39", "VM39"),
+        _ucsc_table("refseq-all", "RefSeq All", "mm39", "ncbiRefSeq"),
+    ),
+    "mm10": (
+        _ucsc_table("gencode-basic", "GENCODE VM25 basic", "mm10", "wgEncodeGencodeBasicVM25"),
+        _ucsc_table(
+            "gencode-comprehensive", "GENCODE VM25 comprehensive", "mm10", "wgEncodeGencodeCompVM25"
+        ),
+        _ucsc_table("refseq-curated", "RefSeq Curated", "mm10", "ncbiRefSeqCurated"),
+    ),
+    "rn6": (
+        _ucsc_table("ensembl", "Ensembl (gene IDs)", "rn6", "ensGene"),
+        _ucsc_table("refseq-curated", "RefSeq Curated", "rn6", "ncbiRefSeqCurated"),
+    ),
+    "dm6": (_ucsc_table("ensembl", "Ensembl (gene IDs)", "dm6", "ensGene"),),
+    "ce11": (_ucsc_table("ensembl", "Ensembl (gene IDs)", "ce11", "ensGene"),),
+    "danRer11": (
+        _ucsc_table("ensembl", "Ensembl (gene IDs)", "danRer11", "ensGene"),
+        _ucsc_table("refseq-all", "RefSeq All", "danRer11", "ncbiRefSeq"),
+    ),
+    "sacCer3": (_ucsc_table("ensembl", "Ensembl (gene IDs)", "sacCer3", "ensGene"),),
+    "galGal6": (
+        _ucsc_table("ensembl", "Ensembl (gene IDs)", "galGal6", "ensGene"),
+        _ucsc_table("refseq-all", "RefSeq All", "galGal6", "ncbiRefSeq"),
+    ),
+}
+
 _INDEX_SUFFIXES = (".bai", ".crai", ".tbi", ".csi", ".fai", ".gzi")
 
 # Longest matching suffix wins. role is track, reference, or (via suffixes) index.

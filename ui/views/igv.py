@@ -8,7 +8,7 @@ from django.views.decorators.http import require_GET
 
 from .. import services
 from ..decorators import ui3_login_required
-from ..genome import GENOMES, describe_igv_file, genomic_files
+from ..genome import ANNOTATIONS, GENOMES, describe_igv_file, genomic_files
 from ..http import int_or_none
 
 
@@ -49,6 +49,7 @@ def igv_page(request):
         "ui3/igv/page.html",
         {
             "genomes": GENOMES,
+            "annotations": ANNOTATIONS,
             "jobs": jobs,
             "job_page": job_page,
             "q": "",

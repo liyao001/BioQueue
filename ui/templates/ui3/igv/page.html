@@ -8,6 +8,7 @@
         crossorigin="anonymous" defer></script>
 {% endblock %}
 {% block content %}
+{{ annotations|json_script:"igv-annotations" }}
 <div id="igv-app"
      data-track-url="{% url 'ui3:igv_track' %}"
      data-page-url="{% url 'ui3:igv' %}"
@@ -26,7 +27,13 @@
         {% endfor %}
       </select>
       <p id="igv-reference" class="text-xs mt-2 hidden"></p>
-      <p class="text-xs opacity-60 mt-2">BAM, CRAM, and gzipped VCF or BED files need an index (.bai, .crai, or .tbi) in the same folder. Built-in genomes load from igv.org in your browser. For a private assembly, pick a FASTA with a .fai beside it.</p>
+      <div id="igv-annotation-box" class="mt-3">
+        <label class="text-sm font-medium" for="igv-annotation">Gene annotation</label>
+        <select id="igv-annotation" class="ui-select w-full mt-1">
+          <option value="default">RefSeq (IGV default)</option>
+        </select>
+      </div>
+      <p class="text-xs opacity-60 mt-2">BAM, CRAM, and gzipped VCF or BED files need an index (.bai, .crai, or .tbi) in the same folder. Built-in genomes and gene annotations load from igv.org and UCSC in your browser. For a private assembly, pick a FASTA with a .fai beside it.</p>
 
       <div class="flex items-center justify-between gap-2 mt-4 mb-1">
         <span class="text-sm font-medium">Tracks</span>

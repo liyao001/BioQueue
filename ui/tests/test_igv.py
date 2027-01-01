@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 from pathlib import Path
@@ -7,7 +8,7 @@ from django.urls import reverse
 
 from QueueDB.models import CrossAccess
 from ui.files import encode_trace, list_job_files
-from ui.genome import GENOMES, classify, describe_igv_file, index_candidates
+from ui.genome import ANNOTATIONS, GENOMES, classify, describe_igv_file, index_candidates
 from ui.tests import Ui3TestCase
 
 
@@ -93,6 +94,8 @@ class IgvBrowserTests(Ui3TestCase):
         self.assertLess(body.find("igv.removeBrowser"), body.find("igv.createBrowser"))
         self.assertLess(body.find("dropBrowser(browser)"), body.find("igv.createBrowser"))
         self.assertIn("dropBrowser(created)", body)
+        # igv.js stops a gene lookup after 2 seconds, before the service answers.
+        self.assertIn("browser.searchConfig = GENE_SEARCH", body)
         self.assertContains(page, "hg38")
         self.assertContains(page, "liver-igv")
         self.assertNotContains(page, "hidden-from-alice")
@@ -121,6 +124,25 @@ class IgvBrowserTests(Ui3TestCase):
         self.assertEqual(anon.status_code, 302)
         self.assertIn("/ui/login/", anon["Location"])
         self.assertTrue(secret.pk)
+
+    def test_page_offers_gene_annotations_for_every_genome(self):
+        self.login()
+        page = self.client.get(reverse("ui3:igv"))
+        self.assertContains(page, 'id="igv-annotation"')
+        raw = page.content.decode().split('<script id="igv-annotations" type="application/json">', 1)[1]
+        sent = json.loads(raw.split("</script>", 1)[0])
+        self.assertEqual(set(sent), {gid for gid, _label in GENOMES})
+        for genome, items in ANNOTATIONS.items():
+            ids = [item["id"] for item in items]
+            self.assertTrue(ids)
+            self.assertEqual(len(ids), len(set(ids)))
+            # "default" is the page's own option for the RefSeq track igv.js loads.
+            self.assertNotIn("default", ids)
+            for item in items:
+                self.assertIn("/{}/".format(genome), item["url"])
+        for genome in ("hg38", "hg19", "mm39", "mm10"):
+            labels = [item["label"] for item in sent[genome]]
+            self.assertTrue(any(label.startswith("GENCODE") for label in labels))
 
     def test_track_pairs_bam_with_bai_and_serves_ranges(self):
         job = self._job({
