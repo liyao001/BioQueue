@@ -5,12 +5,26 @@
   var LIVE_KEY = "ui3.igv.session";
   var LIBRARY_KEY = "ui3.igv.library";
   var HANDOFF_PREFIX = "ui3.igv.handoff.";
+  var ANNOTATION_KEY = "ui3.igv.annotation";
+  // The public copy of igv.js's own genome list. igv.org serves only the IGV apps.
+  var GENOME_LIST_URL = "https://raw.githubusercontent.com/igvteam/igv-data/refs/heads/main/genomes/web/genomes.json";
+  // igv.js's own gene lookup, with more time. It allows 2 seconds, but the service
+  // often takes 5, and some annotations have no gene symbols to search instead.
+  var GENE_SEARCH = {
+    type: "plain",
+    url: "https://igv.org/genomes/locus.php?genome=$GENOME$&name=$FEATURE$",
+    coords: 0,
+    timeout: 20000
+  };
+  var DEFAULT_ANNOTATION = "default";
   var MAX_TRACKS = 40;
   var MAX_SAVED = 30;
   var pendingNote = "";
   var trackUrl = root.getAttribute("data-track-url");
   var pageUrl = root.getAttribute("data-page-url");
   var allowedGenomes = (root.getAttribute("data-genomes") || "hg38").split(",");
+  var annotations = JSON.parse(document.getElementById("igv-annotations").textContent);
+  var genomeList = null;
   var browser = null;
   var renderToken = 0;
   var session = loadSession();
@@ -25,13 +39,14 @@
   createBrowser();
 
   function loadSession() {
-    var empty = { v: 1, genome: "hg38", reference: null, tracks: [], locus: "" };
+    var empty = { v: 1, genome: "hg38", annotation: preferredAnnotation("hg38"), reference: null, tracks: [], locus: "" };
     try {
       var raw = readLiveRaw();
       if (!raw) return empty;
       var data = JSON.parse(raw);
       if (!data || typeof data !== "object") return empty;
       data.genome = knownGenome(data.genome) || "hg38";
+      data.annotation = pickAnnotation(data.genome, data.annotation);
       data.reference = data.reference && data.reference.job && data.reference.trace ? data.reference : null;
       data.tracks = Array.isArray(data.tracks) ? data.tracks.slice(0, MAX_TRACKS) : [];
       data.locus = cleanLocus(data.locus);
@@ -62,6 +77,7 @@
       sessionStorage.setItem(LIVE_KEY, JSON.stringify({
         v: 1,
         genome: knownGenome(data.genome) || "hg38",
+        annotation: data.annotation,
         reference: data.reference,
         tracks: (data.tracks || []).slice(0, MAX_TRACKS),
         locus: cleanLocus(data.locus)
@@ -75,6 +91,68 @@
       if (allowedGenomes[i] === id) return id;
     }
     return "";
+  }
+
+  function findAnnotation(genome, id) {
+    return (annotations[genome] || []).find(function (item) { return item.id === id; }) || null;
+  }
+
+  // The requested annotation if this genome has it, else the last one chosen here.
+  function pickAnnotation(genome, id) {
+    if (id === DEFAULT_ANNOTATION || findAnnotation(genome, id)) return id;
+    return preferredAnnotation(genome);
+  }
+
+  function annotationChoices() {
+    try {
+      var data = JSON.parse(localStorage.getItem(ANNOTATION_KEY) || "{}");
+      return data && typeof data === "object" ? data : {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function preferredAnnotation(genome) {
+    var id = annotationChoices()[genome];
+    return findAnnotation(genome, id) ? id : DEFAULT_ANNOTATION;
+  }
+
+  function rememberAnnotation(genome, id) {
+    var choices = annotationChoices();
+    choices[genome] = id;
+    try {
+      localStorage.setItem(ANNOTATION_KEY, JSON.stringify(choices));
+    } catch (e) { /* private mode or a full store */ }
+  }
+
+  function toAnnotationConfig(item) {
+    var config = {
+      id: "annotation-" + item.id,
+      name: item.label,
+      type: "annotation",
+      url: item.url,
+      format: item.format,
+      // Below the job tracks, where igv puts its own RefSeq track.
+      order: 100000
+    };
+    if (item.labelField) config.labelField = item.labelField;
+    return config;
+  }
+
+  // igv.js always adds the tracks listed for a built-in genome. Passing the same
+  // entry without its tracks is the only way to leave the default RefSeq out.
+  async function genomeWithoutTracks(id) {
+    // Keep a failed request too. Retrying a blocked host would delay every redraw.
+    if (!genomeList) genomeList = fetchGenomeList();
+    var entry = (await genomeList).find(function (item) { return item.id === id; });
+    if (!entry) throw new Error("Unknown genome " + id);
+    return Object.assign({}, entry, { tracks: [] });
+  }
+
+  async function fetchGenomeList() {
+    var response = await fetch(GENOME_LIST_URL, { signal: AbortSignal.timeout(5000) });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    return response.json();
   }
 
   function splitToken(value) {
@@ -119,6 +197,7 @@
     var genome = knownGenome(params.get("genome"));
     if (genome) {
       data.genome = genome;
+      data.annotation = pickAnnotation(genome, params.get("annotation"));
       data.reference = null;
       data.locus = "";
     }
@@ -139,9 +218,16 @@
   function bind() {
     document.getElementById("igv-genome").addEventListener("change", function () {
       session.genome = knownGenome(this.value) || "hg38";
+      session.annotation = preferredAnnotation(session.genome);
       session.reference = null;
       session.referenceActive = false;
       session.locus = "";
+      saveSession(session);
+      createBrowser();
+    });
+    document.getElementById("igv-annotation").addEventListener("change", function () {
+      session.annotation = pickAnnotation(session.genome, this.value);
+      rememberAnnotation(session.genome, session.annotation);
       saveSession(session);
       createBrowser();
     });
@@ -240,6 +326,8 @@
   async function createBrowser() {
     var token = ++renderToken;
     dropBrowser(browser);
+    // List this genome's annotations now. A slow genome would leave the old ones.
+    renderAnnotations(session.genome);
     function finish(extra) {
       if (token !== renderToken) return;
       var all = (extra || []).slice();
@@ -326,7 +414,19 @@
 
     var options = { showNavigation: true, showCenterGuide: true, tracks: configs };
     if (referenceConfig) options.reference = referenceConfig;
-    else options.genome = knownGenome(session.genome) || "hg38";
+    else {
+      options.genome = knownGenome(session.genome) || "hg38";
+      var annotation = findAnnotation(options.genome, session.annotation);
+      if (annotation) {
+        configs.push(toAnnotationConfig(annotation));
+        try {
+          options.reference = await genomeWithoutTracks(options.genome);
+        } catch (e) {
+          notes.push("Could not read the IGV genome list, so the default RefSeq track is shown as well. Reload the page to try again.");
+        }
+        if (token !== renderToken) return;
+      }
+    }
     if (session.locus) options.locus = session.locus;
 
     host.innerHTML = "";
@@ -366,6 +466,8 @@
       return;
     }
     browser = created;
+    // Set here because igv's "search" option drops the timeout and expects JSON.
+    browser.searchConfig = GENE_SEARCH;
     try {
       browser.on("locuschange", function (frames) {
         try {
@@ -471,6 +573,7 @@
     var genomeId = knownGenome(session.genome) || "hg38";
     session.genome = genomeId;
     if (select && !session.reference) select.value = genomeId;
+    renderAnnotations(genomeId);
     var reference = document.getElementById("igv-reference");
     if (session.reference && session.referenceActive !== false) {
       reference.classList.remove("hidden");
@@ -499,11 +602,27 @@
     renderSaved();
   }
 
+  function renderAnnotations(genomeId) {
+    // A FASTA from a job has no built-in annotation.
+    var usesFasta = Boolean(session.reference && session.referenceActive !== false);
+    document.getElementById("igv-annotation-box").classList.toggle("hidden", usesFasta);
+    var select = document.getElementById("igv-annotation");
+    select.length = 1;
+    (annotations[genomeId] || []).forEach(function (item) {
+      select.add(new Option(item.label, item.id));
+    });
+    session.annotation = pickAnnotation(genomeId, session.annotation);
+    select.value = session.annotation;
+  }
+
   function shareLink() {
     var params = new URLSearchParams();
     params.set("load", "1");
     if (session.reference) params.set("reference", session.reference.job + ":" + session.reference.trace);
-    else params.set("genome", session.genome || "hg38");
+    else {
+      params.set("genome", session.genome || "hg38");
+      params.set("annotation", session.annotation);
+    }
     session.tracks.forEach(function (track) {
       params.append("add", track.job + ":" + track.trace);
     });
@@ -565,6 +684,7 @@
       v: 1,
       name: cleanName(name || ""),
       genome: knownGenome(data.genome) || "hg38",
+      annotation: String(data.annotation || ""),
       locus: cleanLocus(data.locus),
       reference: portableRef(data.reference),
       tracks: (data.tracks || []).slice(0, MAX_TRACKS).map(portableTrack).filter(Boolean)
@@ -575,9 +695,11 @@
     if (!value || typeof value !== "object" || Array.isArray(value)) return null;
     if (value.bioqueue && value.bioqueue !== "igv-session") return null;
     if (!Array.isArray(value.tracks)) return null;
+    var genome = knownGenome(value.genome) || "hg38";
     return {
       name: cleanName(value.name || ""),
-      genome: knownGenome(value.genome) || "hg38",
+      genome: genome,
+      annotation: pickAnnotation(genome, value.annotation),
       locus: cleanLocus(value.locus),
       reference: portableRef(value.reference),
       tracks: value.tracks.map(portableTrack).filter(Boolean).slice(0, MAX_TRACKS)
@@ -586,6 +708,7 @@
 
   function copyOnto(data, parsed) {
     data.genome = parsed.genome;
+    data.annotation = parsed.annotation;
     data.locus = parsed.locus;
     data.reference = parsed.reference;
     data.tracks = parsed.tracks;
